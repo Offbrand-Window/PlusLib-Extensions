@@ -10,6 +10,14 @@ Users install the **complete release wheel**, not this source checkout. Building
 - Arm GNU Toolchain **14.3.Rel1 / GCC 14.3.1**, GNU Make, Git, Python 3.9+ and PROS CLI 3.5.6. Make `arm-none-eabi-g++`, `arm-none-eabi-ranlib`, `make`, `git` and `pros` available on PATH for release engineering. Host tests also require a C++23 compiler with ASan/UBSan. Do not substitute a generic ARM64 or host C++ compiler for the V5 target.
 - For PlusTune parity, check out [PlusTune at ca2507a](https://github.com/Offbrand-Window/PlusTune/tree/ca2507aacc482d53c93567bc55346a2d5a19e672).
 
+## Canonical release builder
+
+Official v0.4.0 firmware payloads and the release wheel are generated on the repository's x86-64 Ubuntu 24.04 native-matrix CI, using the Arm GNU 14.3.Rel1 Linux distribution with verified archive SHA-256 `8f6903f8ceb084d9227b9ef991490413014d991874a1e34074443c2a72b14dbd`. Its stock and kernel ZIP hashes and upstream source commit are also locked. Different host toolchain distributions can produce distinct binary bytes even with the same target ABI and compiler version. Mac-built wheels are useful for isolated local QA but are not the canonical published binary or an interchangeable upgrade over an installed native profile.
+
+The checked-in catalog now pins the firmware hashes produced by the original Linux native build (Actions run 52374193727, job 161997929862). All stock and header digests remain identical to the separately tested Mac build. A fresh Linux run must independently reproduce the complete checked-in catalog without any difference, then pass the installed-wheel native matrix for both kernels, PlusTune export linkage and interrupted-transaction recovery before the verified-wheel artifact is suitable for release. Do not bless a different digest or skip that comparison to make a release pass. Use the verified wheel and its SHA256SUMS.txt from the passing run.
+
+If an early, locally built prerelease wheel installed native features, use that exact wheel to remove them all before replacing it with the canonical wheel. Preserve the project and hidden state, record the selected features, recover a pending transaction with the original CLI if necessary, remove the native features, confirm `pluslib status` reports stock, then reinstall the selected features with the verified published wheel and clean-rebuild. Recovery and manual library replacement are not substitutes for this migration.
+
 ## Build all 14 combinations
 
 Start in a fresh marketplace checkout and use **absolute paths** in the variables below. Three native packages produce seven non-empty binary/header sets for each kernel. None are standalone additional drivetrain archives. The compositor builds each from the pinned original source in a fresh temporary directory; combined gain-scheduling uses the motion-aware patch only when custom motion is selected. The included integration tests cover the optional phases.
