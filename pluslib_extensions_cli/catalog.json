@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "packages": [
+    {
+      "id": "auto-grab",
+      "name": "Auto Grab",
+      "description": "Optional distance-based grab trigger with consecutive samples and rearm hysteresis. It issues a request only; your code controls the mechanism.",
+      "template": "PlusLibExtAutoGrab",
+      "version": "0.1.0",
+      "release_tag": "auto-grab-v0.1.0",
+      "url": "https://github.com/Offbrand-Window/PlusLib-Extensions/releases/download/auto-grab-v0.1.0/PlusLibExtAutoGrab%400.1.0.zip",
+      "sha256": "e11bb1510a70e5fe0d6b3fbbee7b365a99388e61304a627002b5afcfbb8fb8bd",
+      "pluslib_versions": [
+        "0.2.1"
+      ],
+      "kernel_versions": [
+        "4.2.1",
+        "4.2.2"
+      ],
+      "header": "pluslib_extensions/auto_grab.hpp",
+      "files": [
+        "include/pluslib_extensions/auto_grab.hpp",
+        "include/pluslib_extensions/auto-grab/LICENSE",
+        "include/pluslib_extensions/auto-grab/NOTICE.md"
+      ]
+    },
+    {
+      "id": "lift-calibration",
+      "name": "Lift Calibration",
+      "description": "Optional two-point linear calibration of lift height from valid distance readings. It does not drive the lift.",
+      "template": "PlusLibExtLiftCalibration",
+      "version": "0.1.0",
+      "release_tag": "lift-calibration-v0.1.0",
+      "url": "https://github.com/Offbrand-Window/PlusLib-Extensions/releases/download/lift-calibration-v0.1.0/PlusLibExtLiftCalibration%400.1.0.zip",
+      "sha256": "acc94c0c1f59a01def552f5402073b27d7f3c9c31453f800ed982717c038ef68",
+      "pluslib_versions": [
+        "0.2.1"
+      ],
+      "kernel_versions": [
+        "4.2.1",
+        "4.2.2"
+      ],
+      "header": "pluslib_extensions/lift_calibration.hpp",
+      "files": [
+        "include/pluslib_extensions/lift_calibration.hpp",
+        "include/pluslib_extensions/lift-calibration/LICENSE",
+        "include/pluslib_extensions/lift-calibration/NOTICE.md"
+      ]
+    }
+  ]
+}

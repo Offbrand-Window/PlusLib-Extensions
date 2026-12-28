@@ -1,0 +1,12 @@
+{
+  "id": "auto-grab",
+  "name": "PlusLibExtAutoGrab",
+  "version": "0.1.0",
+  "target": "v5",
+  "supported_kernels": ">=4.2.1,<4.3.0",
+  "files": [
+    "include/pluslib_extensions/auto_grab.hpp",
+    "include/pluslib_extensions/auto-grab/LICENSE",
+    "include/pluslib_extensions/auto-grab/NOTICE.md"
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "id": "lift-calibration",
+  "name": "PlusLibExtLiftCalibration",
+  "version": "0.1.0",
+  "target": "v5",
+  "supported_kernels": ">=4.2.1,<4.3.0",
+  "files": [
+    "include/pluslib_extensions/lift_calibration.hpp",
+    "include/pluslib_extensions/lift-calibration/LICENSE",
+    "include/pluslib_extensions/lift-calibration/NOTICE.md"
+  ]
+}

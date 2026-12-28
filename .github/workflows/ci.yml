@@ -1,0 +1,37 @@
+name: Extensions checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Isolated optional-package manifests
+        run: python3 tests/check_package_structure.py
+      - name: C++ behavior (no robot or PROS runtime needed)
+        run: |
+          c++ -std=c++17 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer \
+              -Ipackages/auto-grab/include -Ipackages/lift-calibration/include \
+              tests/extensions_checks.cpp -o /tmp/pluslib-extensions-checks
+          /tmp/pluslib-extensions-checks
+      - name: Marketplace CLI tests
+        run: python3 -m unittest discover -s tests -p 'test_marketplace_cli.py' -v
+      - name: Install PROS CLI (isolated build environment)
+        run: |
+          python3 -m venv /tmp/pluslib-pros
+          /tmp/pluslib-pros/bin/python -m pip install 'pros-cli==3.5.6' 'sentry-sdk<2' 'setuptools<81'
+          /tmp/pluslib-pros/bin/pros --use-analytics=False
+      - name: Build and audit PROS archives
+        run: |
+          python3 scripts/build_templates.py --pros /tmp/pluslib-pros/bin/pros --output /tmp/pluslib-dist
+          python3 tests/check_package_structure.py --archives /tmp/pluslib-dist

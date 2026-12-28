@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Marketplace CLI · PlusLib Extensions</title><meta name="description" content="Learn the marketplace command-line interface and package operations.">
+<link rel="stylesheet" href="styles.css"><link rel="icon" href="favicon.svg" type="image/svg+xml"><script src="docs.js" defer></script>
+</head><body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="topbar"><a class="brand" href="index.html"><span class="mark"><svg viewBox="0 0 32 32" width="28" height="28" fill="none" aria-hidden="true"><rect x="3" y="3" width="26" height="26" rx="7" stroke="currentColor" stroke-width="1.7"/><path d="M16 9v14M9 16h14M6.5 24.8L13 18.3M18.3 13L24.8 6.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span><span>PlusLib <span class="brand-accent">Extensions</span><small>Developer documentation</small></span></a>
+<div class="headerlinks"><a href="https://offbrand-window.github.io/PlusLib/">PlusLib core</a><a href="https://github.com/Offbrand-Window/PlusLib-Extensions">GitHub <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 12L12 4M5 4h7v7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></a></div></header>
+<details class="mobile-nav"><summary>Documentation navigation</summary><nav aria-label="Documentation"><div class="navgroup"><p>Start here</p><a href="index.html">Overview</a><a href="install.html">Installation</a><a href="cli.html" aria-current="page">Marketplace CLI</a></div><div class="navgroup"><p>Extensions</p><a href="auto-grab.html">AutoGrab</a><a href="lift-calibration.html">LiftCalibration</a></div><div class="navgroup"><p>Developers</p><a href="contribute.html">Contributing</a></div></nav></details>
+<div class="layout">
+<aside class="sidebar"><nav aria-label="Documentation"><div class="navgroup"><p>Start here</p><a href="index.html">Overview</a><a href="install.html">Installation</a><a href="cli.html" aria-current="page">Marketplace CLI</a></div><div class="navgroup"><p>Extensions</p><a href="auto-grab.html">AutoGrab</a><a href="lift-calibration.html">LiftCalibration</a></div><div class="navgroup"><p>Developers</p><a href="contribute.html">Contributing</a></div><div class="navgroup sidebar-foot"><a href="https://github.com/Offbrand-Window/PlusLib-Extensions/releases">Package releases ↗</a><a href="https://github.com/Offbrand-Window/PlusLib-Extensions/issues">Report an issue ↗</a></div></nav><p class="credit">Bird’s Aren’t Real<br>RECF Team 3796B</p></aside>
+<main class="doc" id="main" tabindex="-1">
+<h1>Marketplace CLI</h1>
+<p class="lead">Discover, inspect, install, and remove packages using the catalog bundled with the marketplace.</p>
+<h2 id="commands">Command reference</h2>
+<table><thead><tr><th scope="col">Command</th><th scope="col">Purpose</th></tr></thead><tbody>
+<tr><th scope="row"><code>list</code></th><td>Show the extension catalog; also show installed status when a project is found.</td></tr>
+<tr><th scope="row"><code>info &lt;id&gt;</code></th><td>Show details for a catalog package, including its native template name and version.</td></tr>
+<tr><th scope="row"><code>install &lt;id&gt;</code></th><td>Verify and install the pinned package in a compatible PlusLib project.</td></tr>
+<tr><th scope="row"><code>installed</code></th><td>Show marketplace extension templates installed in the selected project.</td></tr>
+<tr><th scope="row"><code>remove &lt;id&gt;</code></th><td>Uninstall the matching extension version. Does not uninstall PlusLib.</td></tr>
+</tbody></table>
+<div class="codebox"><div class="codehead"><span>Shell</span><button type="button" class="copy" data-copy aria-label="Copy Shell code">Copy</button></div><pre tabindex="0"><code>pluslib-extensions list
+pluslib-extensions info lift-calibration
+pluslib-extensions install lift-calibration
+pluslib-extensions installed
+pluslib-extensions remove lift-calibration</code></pre></div>
+<h2 id="projects">Select a project</h2>
+<p>Run a project command in your robot project's root or a subdirectory. The CLI locates the nearest <code>project.pros</code> in the parent directory tree.</p>
+<p>You can explicitly select a project using <code>--project</code> with <code>list</code>, <code>installed</code>, <code>install</code>, and <code>remove</code>.</p>
+<div class="codebox"><div class="codehead"><span>Shell</span><button type="button" class="copy" data-copy aria-label="Copy Shell code">Copy</button></div><pre tabindex="0"><code>pluslib-extensions install auto-grab --project &quot;/path/to/robot/project&quot;
+pluslib-extensions installed --project &quot;/path/to/robot/project&quot;</code></pre></div>
+<p>Catalog listing and <code>info</code> do not require network access. Both can be used before setting up a robot project. To see installed extensions, select an existing project.</p>
+<h2 id="package-ids">Package IDs</h2>
+<table><thead><tr><th scope="col">Marketplace ID</th><th scope="col">Native PROS template</th></tr></thead><tbody>
+<tr><th scope="row"><a href="auto-grab.html"><code>auto-grab</code></a></th><td><code>PlusLibExtAutoGrab@0.1.0</code></td></tr>
+<tr><th scope="row"><a href="lift-calibration.html"><code>lift-calibration</code></a></th><td><code>PlusLibExtLiftCalibration@0.1.0</code></td></tr>
+</tbody></table>
+<p>Use the short ID with the marketplace command; use the full template name and version when installing manually with PROS. The marketplace uses the catalog's pinned version. It does not offer arbitrary version selection or automatically update your project.</p>
+<h2 id="validation">How installation works</h2>
+<ol class="steps"><li>Check that the selected project has a compatible PlusLib and PROS kernel.</li><li>Download the exact ZIP identified by the bundled catalog. Verify its SHA-256 checksum, contents, and template metadata.</li><li>Fetch the verified archive into PROS, then apply only its template version. Do not download or upgrade other templates.</li><li>Leave normal compilation of the robot code to <code>pros make</code>.</li></ol>
+<p>Removal uses the native PROS template uninstaller. If the installed version does not match the bundled catalog, the marketplace refuses to delete unknown files. This protects user changes and unrelated packages.</p>
+<h2 id="troubleshooting">Troubleshooting</h2>
+<dl class="troubleshooting"><dt>Command not found</dt><dd>Activate the Python environment where the CLI was installed, or use the module invocation from the checkout root: <code>python3 -m pluslib_extensions_cli</code>.</dd>
+<dt>No project found</dt><dd>Run inside the robot project directory, or specify <code>--project</code> with the directory containing <code>project.pros</code>.</dd>
+<dt>Unsupported base or kernel</dt><dd>Consult <a href="install.html#compatibility">compatibility</a>. The CLI will not replace or upgrade your PlusLib or PROS kernel for you.</dd>
+<dt>Missing or invalid archive</dt><dd>The CLI stops instead of installing an unverified package. Check the matching <a href="https://github.com/Offbrand-Window/PlusLib-Extensions/releases">package release</a> and catalog version.</dd>
+<dt>Header not found after installation</dt><dd>Check <code>pluslib-extensions installed</code>, the header's exact spelling, and the project's template state. Clean and rebuild after any template change.</dd></dl>
+<nav class="pagination" aria-label="Previous and next page"><a href="install.html"><small>Previous</small><span>Installation</span></a><a class="next" href="auto-grab.html"><small>Next</small><span>AutoGrab <span aria-hidden="true">→</span></span></a></nav><footer>PlusLib Extensions · MIT-licensed open source project.<br>Not affiliated with or endorsed by RECF.</footer></main>
+<aside class="toc"><nav aria-label="On this page"><p>On this page</p><ul><li><a href="#commands">Command reference</a></li><li><a href="#projects">Select a project</a></li><li><a href="#package-ids">Package IDs</a></li><li><a href="#validation">How installation works</a></li><li><a href="#troubleshooting">Troubleshooting</a></li></ul></nav></aside>
+</div><span class="sr-only" id="copy-status" role="status" aria-live="polite"></span>
+</body></html>

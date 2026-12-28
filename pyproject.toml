@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pluslib-extensions-cli"
+version = "0.1.0"
+description = "Discover and install optional PlusLib extensions in a PROS project"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+pluslib-extensions = "pluslib_extensions_cli.cli:main"
+
+[tool.setuptools]
+packages = ["pluslib_extensions_cli"]
+
+[tool.setuptools.package-data]
+pluslib_extensions_cli = ["catalog.json"]
