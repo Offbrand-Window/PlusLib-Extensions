@@ -142,7 +142,12 @@ def records_files(record):
 
 def check_requirements(pkg, templates):
     core, kernel = templates.get("PlusLib"), templates.get("kernel")
-    require(core is not None, "PlusLib is not installed. Install the official PlusLib template first; this CLI never installs or upgrades it.")
+    vanilla = templates.get("LemLib")
+    if vanilla is not None and core is None:
+        require(vanilla["version"] == "0.5.6", "The supported stock version is LemLib 0.5.6.")
+        require(kernel and kernel["version"] in pkg["kernel_versions"], "Unsupported PROS kernel.")
+        return
+    require(core is not None, "PlusLib is not installed. Use vanilla LemLib@0.5.6 or a supported legacy project.")
     require(core["version"] in pkg["pluslib_versions"], f"Unsupported PlusLib {core['version']}; tested versions: {', '.join(pkg['pluslib_versions'])}.")
     require(kernel and kernel["version"] in pkg["kernel_versions"], f"Unsupported PROS kernel; tested versions: {', '.join(pkg['kernel_versions'])}.")
     require("LemLib" not in templates, "Remove the conflicting LemLib template using PROS before using PlusLib extensions.")
@@ -334,7 +339,8 @@ def show_info(pkg):
     print(f"{pkg['name']} ({pkg['id']}) v{pkg['version']}")
     print(pkg["description"])
     print(f"PROS template: {pkg['template']}@{pkg['version']}")
-    print(f"PlusLib versions: {', '.join(pkg['pluslib_versions'])}")
+    print("Vanilla LemLib: 0.5.6")
+    print(f"Legacy PlusLib versions: {', '.join(pkg['pluslib_versions'])}")
     print(f"PROS kernels: {', '.join(pkg['kernel_versions'])}")
     print(f"Header: {pkg['header']}")
     print(f"Release asset: {pkg['url']}")
@@ -342,37 +348,66 @@ def show_info(pkg):
 
 
 def main(argv=None):
+    from . import native, helpers
     try:
         packages = load_catalog()
-        parser = argparse.ArgumentParser(prog="pluslib-extensions", description=__doc__)
-        sub = parser.add_subparsers(dest="command", required=True)
-        for command, help_text in (
-            ("list", "List available extensions"), ("installed", "List installed marketplace extensions"),
-            ("info", "Show extension details"), ("install", "Opt in by installing one extension"),
-            ("remove", "Uninstall one extension"),
-        ):
-            p = sub.add_parser(command, help=help_text)
+        p = argparse.ArgumentParser(prog="pluslib", description="Install opt-in native robot features; never uploads to hardware.")
+        p.add_argument("--version", action="version", version="0.4.0")
+        sub = p.add_subparsers(dest="command", required=True)
+        for command in ("list", "installed", "status", "info", "install", "remove", "recover"):
+            op = sub.add_parser(command)
             if command in {"info", "install", "remove"}:
-                p.add_argument("package", choices=sorted(packages))
+                op.add_argument("package", choices=sorted(set(packages) | set(native.IDS)))
             if command != "info":
-                p.add_argument("--project", metavar="PATH", help="Existing PROS project (default: current directory or parent)")
-        args = parser.parse_args(argv)
+                op.add_argument("--project", metavar="PATH", help="Existing V5 PROS project; defaults to current directory")
+            if command in {"install", "remove"}:
+                op.add_argument("--dry-run", action="store_true", help="Validate and preview; write nothing")
+        args = p.parse_args(argv)
+        pid = getattr(args, "package", None)
         if args.command == "info":
-            show_info(packages[args.package])
+            if pid in native.IDS:
+                print(f"{pid} (v0.4.0): {native.IDS[pid]}")
+                print("Requires LemLib 0.5.6 and PROS 4.2.1/4.2.2. Installs a matched native archive + headers; rebuild all consumers.")
+            else:
+                show_info(packages[pid])
             return 0
         project = find_project(args.project, required=args.command != "list")
-        if args.command in ("list", "installed"):
-            show_list(packages, project, args.command == "installed")
-        elif args.command == "install":
-            install(project, packages[args.package])
-        elif args.command == "remove":
-            remove(project, packages[args.package])
+        if args.command == "recover":
+            if native.inspect(project, helpers.JOURNAL).exists():
+                helpers.run(project, packages)
+            else:
+                native.transaction(project, recover=True)
+            return 0
+        if project:
+            require(not native.inspect(project, helpers.JOURNAL).exists(), "Interrupted helper transaction. Run 'pluslib recover'.")
+            require(not native.inspect(project, native.PENDING).exists(), "Interrupted native transaction. Run 'pluslib recover'.")
+        if args.command in ("list", "installed", "status"):
+            t = project_templates(project) if project else {}
+            active = set()
+            if "LemLib" in t:
+                k, _ = native.kernel_for(project)
+                key = native.read_state(project, k)
+                if args.command == "status" or key != native.BASE:
+                    active = native.transaction(project)
+            elif project and native.inspect(project, native.STATE).exists():
+                raise MarketplaceError("Native state exists without its matching LemLib installation. Restore the original template.")
+            for n, desc in native.IDS.items():
+                if n in active or args.command == "list":
+                    print(f"{n:<22} 0.4.0 " + ("[installed] " if n in active else "") + desc)
+            if args.command == "status":
+                print("Native profile: " + (native.profile(active) if "LemLib" in t else "not a supported vanilla LemLib project"))
+            if not (active and args.command != "list" and not any(g["template"] in t for g in packages.values())):
+                show_list(packages, project, args.command != "list")
+        elif pid in native.IDS:
+            native.transaction(project, pid, remove=args.command == "remove", dry=args.dry_run)
+        else:
+            helpers.run(project, packages, packages[pid], remove=args.command == "remove", dry=args.dry_run)
         return 0
-    except MarketplaceError as exc:
+    except (MarketplaceError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        print("Cancelled. If PROS was running, inspect the project before retrying.", file=sys.stderr)
+        print("Cancelled. Inspect project status before retrying.", file=sys.stderr)
         return 130
 
 

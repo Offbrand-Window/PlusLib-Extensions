@@ -4,16 +4,18 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pluslib-extensions-cli"
-version = "0.1.0"
-description = "Discover and install optional PlusLib extensions in a PROS project"
+version = "0.4.0"
+description = "Install optional PlusLib features into vanilla VEX V5 LemLib projects"
 requires-python = ">=3.9"
 dependencies = []
 
 [project.scripts]
+pluslib = "pluslib_extensions_cli.cli:main"
 pluslib-extensions = "pluslib_extensions_cli.cli:main"
 
 [tool.setuptools]
+license-files = ["LICENSE", "LICENSE.fmt", "NOTICE.md"]
 packages = ["pluslib_extensions_cli"]
 
 [tool.setuptools.package-data]
-pluslib_extensions_cli = ["catalog.json"]
+pluslib_extensions_cli = ["catalog.json", "native_data/*.json", "native_data/blobs/*"]

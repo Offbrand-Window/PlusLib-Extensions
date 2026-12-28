@@ -3,3 +3,6 @@ dist/
 __pycache__/
 *.zip
 *.pyc
+
+pluslib_extensions_cli/native_data/blobs/
+*.egg-info/

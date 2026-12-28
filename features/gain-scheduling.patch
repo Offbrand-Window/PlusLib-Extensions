@@ -1,0 +1,339 @@
+diff --git a/include/lemlib/chassis/chassis.hpp b/include/lemlib/chassis/chassis.hpp
+index f85c26c..03c5a12 100644
+--- a/include/lemlib/chassis/chassis.hpp
++++ b/include/lemlib/chassis/chassis.hpp
+@@ -6,6 +6,7 @@
+ #include "lemlib/chassis/trackingWheel.hpp"
+ #include "lemlib/pose.hpp"
+ #include "lemlib/pid.hpp"
++#include <utility>
+ #include "lemlib/exitcondition.hpp"
+ #include "lemlib/driveCurve.hpp"
+ 
+@@ -72,6 +73,7 @@ class ControllerSettings {
+          * for an amount of time determined by largeErrorTimeout
+          * @param largeErrorTimeout the time the chassis controller will wait before exiting if error is within a
+          * certain range determined by largeError
++         * @param gainSchedule optional PID schedule; distances in inches, turns in degrees.
+          * @param slew maximum acceleration
+          *
+          * @b Example
+@@ -88,7 +90,7 @@ class ControllerSettings {
+          * @endcode
+          */
+         ControllerSettings(float kP, float kI, float kD, float windupRange, float smallError, float smallErrorTimeout,
+-                           float largeError, float largeErrorTimeout, float slew)
++                           float largeError, float largeErrorTimeout, float slew, GainSchedule gainSchedule = {})
+             : kP(kP),
+               kI(kI),
+               kD(kD),
+@@ -97,7 +99,8 @@ class ControllerSettings {
+               smallErrorTimeout(smallErrorTimeout),
+               largeError(largeError),
+               largeErrorTimeout(largeErrorTimeout),
+-              slew(slew) {}
++              slew(slew),
++              gainSchedule(std::move(gainSchedule)) {}
+ 
+         float kP;
+         float kI;
+@@ -108,6 +111,7 @@ class ControllerSettings {
+         float largeError;
+         float largeErrorTimeout;
+         float slew;
++        GainSchedule gainSchedule;
+ };
+ 
+ /**
+diff --git a/include/lemlib/pid.hpp b/include/lemlib/pid.hpp
+index 0023899..bdcca56 100644
+--- a/include/lemlib/pid.hpp
++++ b/include/lemlib/pid.hpp
+@@ -1,6 +1,60 @@
+ #pragma once
+ 
++#define PLUSLIB_HAS_GAIN_SCHEDULING 1
++
++#include <initializer_list>
++#include <optional>
++#include <vector>
++
+ namespace lemlib {
++/** @brief A PID's proportional, integral and derivative coefficients. */
++struct PIDGains {
++        float kP = 0;
++        float kI = 0;
++        float kD = 0;
++};
++
++/** @brief A gain table knot; setpoint is a nonnegative magnitude (inches or degrees for chassis controllers). */
++struct GainPoint {
++        float setpoint;
++        float kP;
++        float kI;
++        float kD;
++};
++
++enum class GainScheduleMode {
++    ErrorMagnitude, ///< Interpolate using |error| on every PID update.
++    MotionSetpoint ///< Latch the requested motion/phase magnitude once and hold its gains.
++};
++
++/**
++ * @brief Optional piecewise-linear PID gain table. Construct once, query without allocation.
++ *
++ * Knots can be supplied in any order and are sorted by setpoint. Duplicate,
++ * negative or nonfinite setpoints and nonfinite gains invalidate the whole
++ * table. Empty valid and invalid tables both disable scheduling; base PID
++ * gains remain usable. Queries clamp below/above the endpoints.
++ */
++class GainSchedule {
++    public:
++        GainSchedule() = default;
++        GainSchedule(std::initializer_list<GainPoint> points, GainScheduleMode mode = GainScheduleMode::ErrorMagnitude);
++        explicit GainSchedule(std::vector<GainPoint> points, GainScheduleMode mode = GainScheduleMode::ErrorMagnitude);
++
++        bool valid() const { return validTable; }
++
++        bool empty() const { return points.empty(); }
++
++        GainScheduleMode mode() const { return strategy; }
++
++        /** @brief Interpolate at |magnitude|, or return fallback for invalid/empty tables and nonfinite keys. */
++        PIDGains gainsAt(float magnitude, PIDGains fallback = {}) const;
++    private:
++        std::vector<GainPoint> points;
++        GainScheduleMode strategy = GainScheduleMode::ErrorMagnitude;
++        bool validTable = true;
++};
++
+ class PID {
+     public:
+         /**
+@@ -11,6 +65,7 @@ class PID {
+          * @param kD derivative gain
+          * @param windupRange integral anti windup range
+          * @param signFlipReset whether to reset integral when sign of error flips
++         * @param schedule optional gain schedule (empty/invalid preserves the original fixed gains)
+          *
+          * @b Example
+          * @code {.cpp}
+@@ -22,7 +77,8 @@ class PID {
+          *         false); // don't reset integral when sign of error flips
+          * @endcode
+          */
+-        PID(float kP, float kI, float kD, float windupRange = 0, bool signFlipReset = false);
++        PID(float kP, float kI, float kD, float windupRange = 0, bool signFlipReset = false,
++            GainSchedule schedule = {});
+ 
+         /**
+          * @brief Update the PID
+@@ -44,7 +100,7 @@ class PID {
+         float update(float error);
+ 
+         /**
+-         * @brief reset integral, derivative, and prevTime
++         * @brief Reset integral, previous error and the fixed-setpoint latch.
+          *
+          * @b Example
+          * @code {.cpp}
+@@ -60,6 +116,27 @@ class PID {
+          * @endcode
+          */
+         void reset();
++
++        /**
++         * @brief Reset and explicitly latch a known motion/phase setpoint magnitude.
++         *
++         * MotionSetpoint mode uses |motionSetpoint|; ErrorMagnitude mode still
++         * uses each |error|. A nonfinite setpoint clears the latch, as reset().
++         */
++        void reset(float motionSetpoint);
++
++        /**
++         * @brief Set the MotionSetpoint anchor without resetting accumulated error.
++         *
++         * Nonfinite input clears the anchor. Without an explicit anchor, the
++         * next finite PID update latches its |error| in MotionSetpoint mode.
++         */
++        void setMotionSetpoint(float magnitude);
++
++        /** @brief Replace the schedule and reset controller state; configure while the controller is idle. */
++        void setGainSchedule(GainSchedule schedule);
++
++        const GainSchedule& getGainSchedule() const { return schedule; }
+     protected:
+         // gains
+         const float kP;
+@@ -72,5 +149,9 @@ class PID {
+ 
+         float integral = 0;
+         float prevError = 0;
++    private:
++        GainSchedule schedule;
++        std::optional<float> motionSetpoint;
++        float integralOutput = 0; // weighted history for scheduled mode
+ };
+ } // namespace lemlib
+\ No newline at end of file
+diff --git a/src/lemlib/chassis/chassis.cpp b/src/lemlib/chassis/chassis.cpp
+index 0fb053d..09ee4b4 100644
+--- a/src/lemlib/chassis/chassis.cpp
++++ b/src/lemlib/chassis/chassis.cpp
+@@ -34,8 +34,10 @@ lemlib::Chassis::Chassis(Drivetrain drivetrain, ControllerSettings linearSetting
+       sensors(sensors),
+       throttleCurve(throttleCurve),
+       steerCurve(steerCurve),
+-      lateralPID(linearSettings.kP, linearSettings.kI, linearSettings.kD, linearSettings.windupRange, true),
+-      angularPID(angularSettings.kP, angularSettings.kI, angularSettings.kD, angularSettings.windupRange, true),
++      lateralPID(linearSettings.kP, linearSettings.kI, linearSettings.kD, linearSettings.windupRange, true,
++                 linearSettings.gainSchedule),
++      angularPID(angularSettings.kP, angularSettings.kI, angularSettings.kD, angularSettings.windupRange, true,
++                 angularSettings.gainSchedule),
+       lateralLargeExit(lateralSettings.largeError, lateralSettings.largeErrorTimeout),
+       lateralSmallExit(lateralSettings.smallError, lateralSettings.smallErrorTimeout),
+       angularLargeExit(angularSettings.largeError, angularSettings.largeErrorTimeout),
+diff --git a/src/lemlib/chassis/motions/moveToPoint.cpp b/src/lemlib/chassis/motions/moveToPoint.cpp
+index 2eb7c12..ab3f510 100644
+--- a/src/lemlib/chassis/motions/moveToPoint.cpp
++++ b/src/lemlib/chassis/motions/moveToPoint.cpp
+@@ -19,7 +19,6 @@ void lemlib::Chassis::moveToPoint(float x, float y, int timeout, MoveToPointPara
+     }
+ 
+     // reset PIDs and exit conditions
+-    lateralPID.reset();
+     lateralLargeExit.reset();
+     lateralSmallExit.reset();
+     angularPID.reset();
+@@ -37,6 +36,8 @@ void lemlib::Chassis::moveToPoint(float x, float y, int timeout, MoveToPointPara
+     // calculate target pose in standard form
+     Pose target(x, y);
+     target.theta = lastPose.angle(target);
++    // Select gains from full endpoint distance, not its instantaneous heading projection.
++    lateralPID.reset(lastPose.distance(target));
+ 
+     // main loop
+     while (!timer.isDone() && ((!lateralSmallExit.getExit() && !lateralLargeExit.getExit()) || !close) &&
+diff --git a/src/lemlib/chassis/motions/moveToPose.cpp b/src/lemlib/chassis/motions/moveToPose.cpp
+index 510c6d1..3017be6 100644
+--- a/src/lemlib/chassis/motions/moveToPose.cpp
++++ b/src/lemlib/chassis/motions/moveToPose.cpp
+@@ -19,7 +19,6 @@ void lemlib::Chassis::moveToPose(float x, float y, float theta, int timeout, Mov
+     }
+ 
+     // reset PIDs and exit conditions
+-    lateralPID.reset();
+     lateralLargeExit.reset();
+     lateralSmallExit.reset();
+     angularPID.reset();
+@@ -35,6 +34,8 @@ void lemlib::Chassis::moveToPose(float x, float y, float theta, int timeout, Mov
+ 
+     // initialize vars used between iterations
+     Pose lastPose = getPose();
++    // Select gains from full endpoint distance, not its instantaneous heading projection.
++    lateralPID.reset(lastPose.distance(target));
+     distTraveled = 0;
+     Timer timer(timeout);
+     bool close = false;
+diff --git a/src/lemlib/pid.cpp b/src/lemlib/pid.cpp
+index 17477f4..4de6862 100644
+--- a/src/lemlib/pid.cpp
++++ b/src/lemlib/pid.cpp
+@@ -1,15 +1,71 @@
+ #include "pid.hpp"
+ #include "util.hpp"
++#include <algorithm>
++#include <cmath>
++#include <utility>
+ 
+ namespace lemlib {
+-PID::PID(float kP, float kI, float kD, float windupRange, bool signFlipReset)
++GainSchedule::GainSchedule(std::initializer_list<GainPoint> points, GainScheduleMode mode)
++    : GainSchedule(std::vector<GainPoint>(points), mode) {}
++
++GainSchedule::GainSchedule(std::vector<GainPoint> points, GainScheduleMode mode)
++    : points(std::move(points)),
++      strategy(mode) {
++    validTable = (strategy == GainScheduleMode::ErrorMagnitude || strategy == GainScheduleMode::MotionSetpoint) &&
++                 std::all_of(this->points.begin(), this->points.end(), [](const GainPoint& p) {
++                     return std::isfinite(p.setpoint) && p.setpoint >= 0 && std::isfinite(p.kP) &&
++                            std::isfinite(p.kI) && std::isfinite(p.kD);
++                 });
++    if (validTable) {
++        std::sort(this->points.begin(), this->points.end(),
++                  [](const GainPoint& a, const GainPoint& b) { return a.setpoint < b.setpoint; });
++        validTable =
++            std::adjacent_find(this->points.begin(), this->points.end(), [](const GainPoint& a, const GainPoint& b) {
++                return a.setpoint == b.setpoint;
++            }) == this->points.end();
++    }
++    if (!validTable) this->points.clear();
++}
++
++PIDGains GainSchedule::gainsAt(float magnitude, PIDGains fallback) const {
++    if (!validTable || points.empty() || !std::isfinite(magnitude)) return fallback;
++    magnitude = std::fabs(magnitude);
++    if (magnitude <= points.front().setpoint) return {points.front().kP, points.front().kI, points.front().kD};
++    if (magnitude >= points.back().setpoint) return {points.back().kP, points.back().kI, points.back().kD};
++    const auto hi = std::lower_bound(points.begin(), points.end(), magnitude,
++                                     [](const GainPoint& p, float x) { return p.setpoint < x; });
++    const auto& lo = *(hi - 1);
++    const float t = (magnitude - lo.setpoint) / (hi->setpoint - lo.setpoint);
++    return {std::lerp(lo.kP, hi->kP, t), std::lerp(lo.kI, hi->kI, t), std::lerp(lo.kD, hi->kD, t)};
++}
++
++PID::PID(float kP, float kI, float kD, float windupRange, bool signFlipReset, GainSchedule schedule)
+     : kP(kP),
+       kI(kI),
+       kD(kD),
+       windupRange(windupRange),
+-      signFlipReset(signFlipReset) {}
++      signFlipReset(signFlipReset),
++      schedule(std::move(schedule)) {}
+ 
+ float PID::update(const float error) {
++    if (!schedule.empty()) {
++        if (!std::isfinite(error)) return 0;
++        const bool fixed = schedule.mode() == GainScheduleMode::MotionSetpoint;
++        const float magnitude = fixed && motionSetpoint ? *motionSetpoint : std::fabs(error);
++        const PIDGains gains = schedule.gainsAt(magnitude, {kP, kI, kD});
++        // Integrate the *weighted* error instead of rescaling all history by
++        // the current kI. A gain knot cannot by itself cause a jump in I.
++        float nextIntegral = integralOutput + gains.kI * error;
++        if (signFlipReset && sgn(error) != sgn(prevError)) nextIntegral = 0;
++        if (std::fabs(error) > windupRange && windupRange != 0) nextIntegral = 0;
++        const float output = error * gains.kP + nextIntegral + (error - prevError) * gains.kD;
++        if (!std::isfinite(nextIntegral) || !std::isfinite(output)) return 0;
++        if (fixed && !motionSetpoint) motionSetpoint = magnitude;
++        integralOutput = nextIntegral;
++        prevError = error;
++        return output;
++    }
++    // No schedule: preserve upstream arithmetic and reset behavior exactly.
+     // calculate integral
+     integral += error;
+     if (sgn(error) != sgn((prevError)) && signFlipReset) integral = 0;
+@@ -26,5 +82,22 @@ float PID::update(const float error) {
+ void PID::reset() {
+     integral = 0;
+     prevError = 0;
++    integralOutput = 0;
++    motionSetpoint.reset();
++}
++
++void PID::reset(float setpoint) {
++    reset();
++    setMotionSetpoint(setpoint);
++}
++
++void PID::setMotionSetpoint(float magnitude) {
++    if (std::isfinite(magnitude)) motionSetpoint = std::fabs(magnitude);
++    else motionSetpoint.reset();
++}
++
++void PID::setGainSchedule(GainSchedule newSchedule) {
++    schedule = std::move(newSchedule);
++    reset();
+ }
+ } // namespace lemlib
+\ No newline at end of file
