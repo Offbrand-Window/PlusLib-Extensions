@@ -1,0 +1,54 @@
+name: Native marketplace
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and exercise selected-feature firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          W="$(mktemp -d)"
+          curl --fail --location --retry 4 -o "$W/tools.tar.xz" 'https://developer.arm.com/-/media/Files/downloads/gnu/14.3.rel1/binrel/arm-gnu-toolchain-14.3.rel1-x86_64-arm-none-eabi.tar.xz'
+          echo "8f6903f8ceb084d9227b9ef991490413014d991874a1e34074443c2a72b14dbd  $W/tools.tar.xz" | sha256sum -c -
+          tar -xJf "$W/tools.tar.xz" -C "$W"
+          python3 -m venv "$W/venv"
+          export PATH="$W/venv/bin:$W/arm-gnu-toolchain-14.3.rel1-x86_64-arm-none-eabi/bin:$PATH"
+          pip install 'pros-cli==3.5.6' 'sentry-sdk<2' 'setuptools==80.10.2' 'wheel==0.48.0'
+          pros --use-analytics=False
+          git clone --quiet --depth 1 --branch v0.5.6 https://github.com/LemLib/LemLib.git "$W/upstream"
+          test "$(git -C "$W/upstream" rev-parse HEAD)" = 3388145e0d90ee3c7c17d7267a30ef64367df4cb
+          curl -fLsS --retry 4 'https://github.com/LemLib/LemLib/releases/download/v0.5.6/LemLib%400.5.6.zip' -o "$W/LemLib@0.5.6.zip"
+          for k in 4.2.1 4.2.2; do
+            curl -fLsS --retry 4 "https://github.com/purduesigbots/pros/releases/download/$k/kernel%40$k.zip" -o "$W/kernel@$k.zip"
+            python scripts/build_native_profiles.py --kernel "$k" --kernel-zip "$W/kernel@$k.zip" --stock "$W/LemLib@0.5.6.zip" --upstream "$W/upstream" --out "$W/profiles" --jobs 4
+            python scripts/pack_native.py --kernel "$k" --stock "$W/LemLib@0.5.6.zip" --profiles "$W/profiles/$k"
+            pros c fetch "$W/kernel@$k.zip"
+          done
+          pros c fetch "$W/LemLib@0.5.6.zip"
+          git diff --exit-code -- pluslib_extensions_cli/native_data/4.2.{1,2}.json
+          SOURCE_DATE_EPOCH=1735689600 pip wheel --no-deps --no-build-isolation . -w "$W/wheels"
+          pip install --force-reinstall --no-deps "$W"/wheels/*.whl
+          for k in 4.2.1 4.2.2; do
+            pros c new-project "$W/base-$k" v5 "$k" --no-default-libs
+            (cd "$W/base-$k" && pros c apply LemLib@0.5.6 --no-download --no-upgrade)
+            python scripts/matrix.py --base "$W/base-$k" --cli "$(command -v pluslib)" --sample tests/native/matrix_main.cpp --plustune-emitter tests/plustune/emit_consumer.py
+            python scripts/fault_recovery.py --base "$W/base-$k" --cli "$(command -v pluslib)"
+          done
+          (cd "$W/wheels" && sha256sum *.whl > SHA256SUMS.txt)
+          echo "VERIFIED_WHEELS=$W/wheels" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pluslib-v0.4.0-verified-wheel
+          path: ${{ env.VERIFIED_WHEELS }}
+          if-no-files-found: error

@@ -22,7 +22,12 @@
         "include/pluslib_extensions/auto_grab.hpp",
         "include/pluslib_extensions/auto-grab/LICENSE",
         "include/pluslib_extensions/auto-grab/NOTICE.md"
-      ]
+      ],
+      "file_sha256": {
+        "include/pluslib_extensions/auto_grab.hpp": "459d4e2fb7deebfc115d12693df4ba30e71152fe0155998bcf9d1d524a67e4b6",
+        "include/pluslib_extensions/auto-grab/LICENSE": "d7ef7871f68d00e93b9ab6502e7b8ac25cf15758cc901944d27764dc036233cc",
+        "include/pluslib_extensions/auto-grab/NOTICE.md": "48e80de76913d82a8715e639070ee641b2d5727773718cac97e08f7960918144"
+      }
     },
     {
       "id": "lift-calibration",
@@ -45,7 +50,12 @@
         "include/pluslib_extensions/lift_calibration.hpp",
         "include/pluslib_extensions/lift-calibration/LICENSE",
         "include/pluslib_extensions/lift-calibration/NOTICE.md"
-      ]
+      ],
+      "file_sha256": {
+        "include/pluslib_extensions/lift_calibration.hpp": "0f07ad4ad40836abee59f2b26e84b07e3b6a7e2168664a956428008d7b64c84f",
+        "include/pluslib_extensions/lift-calibration/LICENSE": "d7ef7871f68d00e93b9ab6502e7b8ac25cf15758cc901944d27764dc036233cc",
+        "include/pluslib_extensions/lift-calibration/NOTICE.md": "48e80de76913d82a8715e639070ee641b2d5727773718cac97e08f7960918144"
+      }
     }
   ]
 }

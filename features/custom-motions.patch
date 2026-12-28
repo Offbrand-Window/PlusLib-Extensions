@@ -1,0 +1,2863 @@
+diff --git a/include/lemlib/chassis/chassis.hpp b/include/lemlib/chassis/chassis.hpp
+index f85c26c0ef3ea52e95f5b2b95c7a922b3d3e8b2b..37d77ae07d5cec5362a648d0dbc8ec5949017db4 100644
+--- a/include/lemlib/chassis/chassis.hpp
++++ b/include/lemlib/chassis/chassis.hpp
+@@ -1,5 +1,15 @@
+ #pragma once
+ 
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <functional>
++#include <initializer_list>
++#include <memory>
++#include <optional>
++#include <utility>
++#include <vector>
+ #include "pros/rtos.hpp"
+ #include "pros/imu.hpp"
+ #include "lemlib/asset.hpp"
+@@ -190,7 +200,7 @@ struct TurnToPointParams {
+         AngularDirection direction = AngularDirection::AUTO;
+         /** the maximum speed the robot can turn at. Value between 0-127. 127 by default */
+         int maxSpeed = 127;
+-        /** the minimum speed the robot can turn at. If set to a non-zero value, the `it conditions will switch to less
++        /** the minimum speed the robot can turn at. If set to a non-zero value, the exit conditions will switch to less
+          * accurate but smoother ones. Value between 0-127. 0 by default */
+         int minSpeed = 0;
+         /** angle between the robot and target point where the movement will exit. Only has an effect if minSpeed is
+@@ -211,7 +221,7 @@ struct TurnToHeadingParams {
+         AngularDirection direction = AngularDirection::AUTO;
+         /** the maximum speed the robot can turn at. Value between 0-127. 127 by default */
+         int maxSpeed = 127;
+-        /** the minimum speed the robot can turn at. If set to a non-zero value, the `it conditions will switch to less
++        /** the minimum speed the robot can turn at. If set to a non-zero value, the exit conditions will switch to less
+          * accurate but smoother ones. Value between 0-127. 0 by default */
+         int minSpeed = 0;
+         /** angle between the robot and target point where the movement will exit. Only has an effect if minSpeed is
+@@ -300,6 +310,8 @@ struct MoveToPoseParams {
+         /** distance between the robot and target point where the movement will exit. Only has an effect if minSpeed is
+          * non-zero.*/
+         float earlyExitRange = 0;
++        /** Align in place, then hold the line heading. Never steers toward a changing bearing. */
++        bool headingLock = false;
+ };
+ 
+ /**
+@@ -321,8 +333,52 @@ struct MoveToPointParams {
+         /** distance between the robot and target point where the movement will exit. Only has an effect if minSpeed is
+          * non-zero.*/
+         float earlyExitRange = 0;
++        /** Align in place, then hold the line heading. Never steers toward a changing bearing. */
++        bool headingLock = false;
++};
++
++/**
++ * @brief Optional settings for the leg arriving at one waypoint.
++ * Omitted fields inherit the path-wide settings, not the previous waypoint's overrides.
++ * Explicit false and zero are values, not requests to inherit.
++ */
++struct PathParamsOverride {
++        std::optional<bool> forwards {};
++        std::optional<float> maxSpeed {};
++        std::optional<float> minSpeed {};
++        std::optional<float> earlyExitRange {};
++        std::optional<float> lookahead {};
++        std::optional<bool> headingLock {};
++};
++
++/** A field coordinate in inches and optional approach settings; no implied heading. */
++struct PathPoint {
++        float x;
++        float y;
++        PathParamsOverride params {};
+ };
+ 
++/** A field pose in inches and clockwise degrees from +Y, with optional approach settings. */
++struct PosePathPoint {
++        float x;
++        float y;
++        float theta = 0; ///< Set pose::natural explicitly for a heading derived from the path.
++        PathParamsOverride params {};
++};
++
++/** Options for coordinate pure pursuit. Heading lock instead drives individual straight legs. */
++struct MoveToPathParams {
++        bool forwards = true;
++        float maxSpeed = 127; ///< PROS motor command ceiling, 0 to 127
++        float minSpeed = 0; ///< Nonzero allows early exit; trades accuracy for speed
++        float earlyExitRange = 0; ///< Inches
++        float lookahead = 7.5f; ///< Target distance ahead along the path in inches; must be positive
++        bool headingLock = false;
++};
++
++using MoveToPosePathParams = MoveToPathParams;
++using MoveDistanceParams = MoveToPointParams;
++
+ // default drive curve
+ extern ExpoDriveCurve defaultDriveCurve;
+ 
+@@ -408,6 +464,7 @@ class Chassis {
+          * @brief Get the pose of the chassis
+          *
+          * @param radians whether theta should be in radians (true) or degrees (false). false by default
++         * @param standardPos use counterclockwise mathematical heading from +X instead of field heading from +Y
+          * @return Pose
+          *
+          * @b Example
+@@ -453,7 +510,7 @@ class Chassis {
+          */
+         void waitUntil(float dist);
+         /**
+-         * @brief Wait until the robot has completed the path
++         * @brief Wait for motions submitted by the time of this call to finish or be cancelled
+          *
+          * @b Example
+          * @code {.cpp}
+@@ -625,10 +682,12 @@ class Chassis {
+          *
+          * @param x x location
+          * @param y y location
+-         * @param theta target heading in degrees.
++         * @param theta target heading in degrees, or pose::natural for the direct approach heading
++         * from the starting position. A standalone move cannot look ahead to another queued motion.
+          * @param timeout longest time the robot can spend moving
+          * @param params struct to simulate named parameters
+          * @param async whether the function should be run asynchronously. true by default
++         * @param heading_lock Use straight heading-locked translation; finish with an in-place pivot to theta.
+          *
+          * @b Example
+          * @code {.cpp}
+@@ -651,7 +710,8 @@ class Chassis {
+          * chassis.moveToPose(0, 0, 0, 4000, {.lead = 0.3});
+          * @endcode
+          */
+-        void moveToPose(float x, float y, float theta, int timeout, MoveToPoseParams params = {}, bool async = true);
++        void moveToPose(float x, float y, float theta, int timeout, MoveToPoseParams params = {}, bool async = true,
++                        bool heading_lock = false);
+         /**
+          * @brief Move the chassis towards a target point
+          *
+@@ -660,6 +720,7 @@ class Chassis {
+          * @param timeout longest time the robot can spend moving
+          * @param params struct to simulate named parameters
+          * @param async whether the function should be run asynchronously. true by default
++         * @param heading_lock Use straight heading-locked translation; align to the target bearing before translating.
+          *
+          * @b Example
+          * @code {.cpp}
+@@ -679,10 +740,61 @@ class Chassis {
+          * chassis.moveToPoint(7.5, 7.5, 4000, {.minSpeed = 60, .earlyExitRange = 5});
+          * @endcode
+          */
+-        void moveToPoint(float x, float y, int timeout, MoveToPointParams params = {}, bool async = true);
++        void moveToPoint(float x, float y, int timeout, MoveToPointParams params = {}, bool async = true,
++                         bool heading_lock = false);
++        /**
++         * @brief Follow a field-coordinate waypoint list using geometric pure pursuit.
++         * @param points field points (inches); the robot's start is implicit. An optional third
++         * member overrides individual path settings on the approach to that point.
++         * @param timeout one overall motion time budget in milliseconds
++         * @param params pursuit lookahead, speed, direction, exit and heading-lock options
++         * @param async queue and return immediately when true; wait for completion when false
++         * @param heading_lock use straight legs with stationary corner turns, rather than pursuit
++         * @note Path data is owned by the motion, including when async is true.
++         */
++        void moveToPath(std::vector<PathPoint> points, int timeout, MoveToPathParams params = {}, bool async = true,
++                        bool heading_lock = false);
++        /**
++         * @brief Follow a smooth path whose waypoint headings constrain the path tangents.
++         * Headings are clockwise degrees from +Y. Pass pose::natural at a waypoint to
++         * select its body heading from the path geometry rather than a fixed angle.
++         * In locked mode the chassis stops to turn rather than curving through waypoints.
++         * @param poses ordered field coordinates in inches with body headings in degrees
++         * @param timeout total time budget in milliseconds across the complete path
++         * @param params path direction, lookahead, speed, exit and lock options
++         * @param async queue and return immediately when true; wait when false
++         * @param heading_lock request straight legs with stationary pivots
++         */
++        void moveToPosePath(std::vector<Pose> poses, int timeout, MoveToPosePathParams params = {}, bool async = true,
++                            bool heading_lock = false);
++        /** @brief Use waypoint records to override individual options on each incoming leg. */
++        void moveToPosePath(std::vector<PosePathPoint> poses, int timeout, MoveToPosePathParams params = {},
++                            bool async = true, bool heading_lock = false);
++
++        /** @brief Inline waypoint list, e.g. {{0, 12, pose::natural, {.maxSpeed = 50}}, {12, 24, 90}}. */
++        void moveToPosePath(std::initializer_list<PosePathPoint> poses, int timeout, MoveToPosePathParams params = {},
++                            bool async = true, bool heading_lock = false) {
++            moveToPosePath(std::vector<PosePathPoint>(poses), timeout, params, async, heading_lock);
++        }
++
++        /**
++         * @brief Translate a signed distance (inches) along a field heading (degrees).
++         * The origin is measured when this motion starts, not when it is queued.
++         * Negative distance or forwards=false selects reverse. Straight-line lock defaults on.
++         * @param distance signed distance in inches
++         * @param theta field heading in clockwise degrees from +Y
++         * @param timeout total time budget in milliseconds
++         * @param params translation direction, speed, exit and lock options
++         * @param async queue and return immediately when true; wait when false
++         * @param heading_lock maintain a fixed body heading during straight translation
++         */
++        void moveDistance(float distance, float theta, int timeout, MoveDistanceParams params = {}, bool async = true,
++                          bool heading_lock = true);
+         /**
+          * @brief Move the chassis along a path
+          *
++         * @param heading_lock convert samples to stop-and-align straight legs; each incoming leg is capped
++         * by the file speed at its start (the final zero-speed row still specifies the endpoint).
+          * @param path the path asset to follow
+          * @param lookahead the lookahead distance. Units in inches. Larger values will make the robot move
+          * faster but will follow the path less accurately
+@@ -707,7 +819,8 @@ class Chassis {
+          * }
+          * @endcode
+          */
+-        void follow(const asset& path, float lookahead, int timeout, bool forwards = true, bool async = true);
++        void follow(const asset& path, float lookahead, int timeout, bool forwards = true, bool async = true,
++                    bool heading_lock = false);
+         /**
+          * @brief Control the robot during the driver using the tank drive control scheme. In this control scheme one
+          * joystick axis controls the left motors' forward and backwards movement of the robot, while the other joystick
+@@ -910,19 +1023,18 @@ class Chassis {
+          */
+         PID angularPID;
+     protected:
+-        /**
+-         * @brief Indicates that this motion is queued and blocks current task until this motion reaches front of queue
+-         */
+-        void requestMotionStart();
+-        /**
+-         * @brief Dequeues this motion and permits queued task to run
+-         */
+-        void endMotion();
++        // Reserve one FIFO slot. The worker owns its arguments; blocking callers wait on their own slot.
++        void dispatchMotion(bool async, std::function<void()> body);
++        bool runCoordinatePursuit(const std::vector<PathPoint>& points, int timeout, MoveToPathParams params,
++                                  uint8_t compState, std::size_t terminalLegFirst = 0);
++        void runPointMotion(float x, float y, int timeout, MoveToPointParams params);
++        bool runStraightSegment(float x, float y, float heading, int timeout, MoveToPointParams params,
++                                unsigned int compState, std::optional<float> finalHeading = std::nullopt,
++                                bool turnOnly = false);
+ 
+-        bool motionRunning = false;
+-        bool motionQueued = false;
+-
+-        float distTraveled = 0;
++        std::uint8_t motionCompState = 0; // worker-only: competition status at submission
++        std::atomic<bool> motionRunning {false};
++        std::atomic<float> distTraveled {-1.0f};
+ 
+         ControllerSettings lateralSettings;
+         ControllerSettings angularSettings;
+@@ -936,6 +1048,20 @@ class Chassis {
+         ExitCondition angularLargeExit;
+         ExitCondition angularSmallExit;
+     private:
++        struct MotionJob {
++                std::function<void()> body;
++                std::uint8_t compState;
++                std::atomic<bool> started {false}, done {false};
++
++                MotionJob(std::function<void()> f, std::uint8_t state)
++                    : body(std::move(f)),
++                      compState(state) {}
++        };
++
++        void processMotions();
++        std::deque<std::shared_ptr<MotionJob>> pendingMotions;
++        std::shared_ptr<MotionJob> activeMotion;
++        bool workerRunning = false;
+         pros::Mutex mutex;
+ };
+ } // namespace lemlib
+diff --git a/include/lemlib/pose.hpp b/include/lemlib/pose.hpp
+index 9080bbbda933fd66093ae0c2d33edbf1c5ec0775..a67fa94a18f9821ccebea056d057f157dd2b76d9 100644
+--- a/include/lemlib/pose.hpp
++++ b/include/lemlib/pose.hpp
+@@ -1,8 +1,15 @@
+ #pragma once
+ 
++#include <limits>
+ #include <string>
+ 
+ namespace lemlib {
++/** Heading selectors for moveToPose and moveToPosePath. */
++namespace pose {
++/** Resolve the target body heading from the route when motion starts; not an odometry reading. */
++inline constexpr float natural = std::numeric_limits<float>::infinity();
++} // namespace pose
++
+ /**
+  * @brief A pose in 2D space
+  *
+@@ -14,6 +21,8 @@ namespace lemlib {
+  */
+ class Pose {
+     public:
++        /** Same heading selector as pose::natural. */
++        static constexpr float natural = pose::natural;
+         float x;
+         float y;
+         float theta;
+diff --git a/src/lemlib/chassis/chassis.cpp b/src/lemlib/chassis/chassis.cpp
+index 0fb053d7e38633d24c2d16e9188066829f69d67b..b92d5382025c7e9a0d8bc8db752a65687b0a86a1 100644
+--- a/src/lemlib/chassis/chassis.cpp
++++ b/src/lemlib/chassis/chassis.cpp
+@@ -105,51 +105,6 @@ lemlib::Pose lemlib::Chassis::getPose(bool radians, bool standardPos) {
+     return pose;
+ }
+ 
+-void lemlib::Chassis::waitUntil(float dist) {
+-    // do while to give the thread time to start
+-    do pros::delay(10);
+-    while (distTraveled <= dist && distTraveled != -1);
+-}
+-
+-void lemlib::Chassis::waitUntilDone() {
+-    do pros::delay(10);
+-    while (distTraveled != -1);
+-}
+-
+-void lemlib::Chassis::requestMotionStart() {
+-    if (this->isInMotion()) this->motionQueued = true; // indicate a motion is queued
+-    else this->motionRunning = true; // indicate a motion is running
+-
+-    // wait until this motion is at front of "queue"
+-    this->mutex.take(TIMEOUT_MAX);
+-
+-    // this->motionRunning should be true
+-    // and this->motionQueued should be false
+-    // indicating this motion is running
+-}
+-
+-void lemlib::Chassis::endMotion() {
+-    // move the "queue" forward 1
+-    this->motionRunning = this->motionQueued;
+-    this->motionQueued = false;
+-
+-    // permit queued motion to run
+-    this->mutex.give();
+-}
+-
+-void lemlib::Chassis::cancelMotion() {
+-    this->motionRunning = false;
+-    pros::delay(10); // give time for motion to stop
+-}
+-
+-void lemlib::Chassis::cancelAllMotions() {
+-    this->motionRunning = false;
+-    this->motionQueued = false;
+-    pros::delay(10); // give time for motion to stop
+-}
+-
+-bool lemlib::Chassis::isInMotion() const { return this->motionRunning; }
+-
+ void lemlib::Chassis::resetLocalPosition() {
+     float theta = this->getPose().theta;
+     lemlib::setPose(lemlib::Pose(0, 0, theta), false);
+diff --git a/src/lemlib/chassis/motions/coordinatePathGeometry.hpp b/src/lemlib/chassis/motions/coordinatePathGeometry.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..6aaf0f1ee03935ed19ea119402af7f9bd2786987
+--- /dev/null
++++ b/src/lemlib/chassis/motions/coordinatePathGeometry.hpp
+@@ -0,0 +1,114 @@
++// Internal geometry for PlusLib coordinate pursuit. Units: inches; angles: compass radians.
++#pragma once
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <vector>
++
++namespace pluslib_detail {
++struct XY {
++        float x, y;
++};
++
++struct ArcNode {
++        XY p;
++        float s, totalTurn;
++};
++
++inline float distance(XY a, XY b) { return std::hypot(a.x - b.x, a.y - b.y); }
++
++inline bool finite(XY p) { return std::isfinite(p.x) && std::isfinite(p.y); }
++
++// Ordered projections: advance only to a neighboring segment, never globally snap to a
++// different branch at a crossing. Each successful advance amortizes across the whole run.
++class Route {
++    public:
++        std::vector<ArcNode> nodes;
++        std::size_t segment = 0;
++        float s = 0;
++
++        bool append(XY p) {
++            if (!finite(p)) return false;
++            if (nodes.empty()) {
++                nodes.push_back({p, 0, 0});
++                return true;
++            }
++            const float length = distance(p, nodes.back().p);
++            if (length <= 1e-4f) return true;
++            const float next = nodes.back().s + length;
++            if (!std::isfinite(next) || next <= nodes.back().s) return false;
++            // Store prefix sums so selecting a target stays O(log n) even on dense splines.
++            auto& b = nodes.back();
++            if (nodes.size() > 1) {
++                const auto a = nodes[nodes.size() - 2].p;
++                const float ax = b.p.x - a.x, ay = b.p.y - a.y;
++                const float bx = p.x - b.p.x, by = p.y - b.p.y;
++                const float turn = std::atan2(ax * by - ay * bx, ax * bx + ay * by);
++                if (!std::isfinite(turn)) return false;
++                b.totalTurn += std::fabs(turn);
++            }
++            nodes.push_back({p, next, b.totalTurn});
++            return true;
++        }
++
++        float length() const { return nodes.back().s; }
++
++        float project(std::size_t i, XY p) const {
++            const auto &a = nodes[i], &b = nodes[i + 1];
++            const float length = distance(a.p, b.p);
++            return std::clamp((p.x - a.p.x) * ((b.p.x - a.p.x) / length) + (p.y - a.p.y) * ((b.p.y - a.p.y) / length),
++                              0.f, length) /
++                   length;
++        }
++
++        XY mix(std::size_t i, float t) const {
++            const auto a = nodes[i].p, b = nodes[i + 1].p;
++            return {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t};
++        }
++
++        void advance(XY p, float lookahead) {
++            advanceWithLookahead(p, [lookahead](std::size_t) { return lookahead; });
++        }
++
++        // A single odometry sample can traverse several short segments. Use the
++        // current segment's gate after each transition, not the old leg's gate.
++        template <typename LookaheadAt> void advanceWithLookahead(XY p, LookaheadAt lookaheadAt) {
++            while (segment + 1 < nodes.size()) {
++                const auto &a = nodes[segment], &b = nodes[segment + 1];
++                const float t = project(segment, p);
++                s = std::max(s, a.s + (b.s - a.s) * t);
++                if (segment + 2 >= nodes.size()) break;
++                const float tNext = project(segment + 1, p);
++                // The proximity gate bounds corner cutting. Strict inequality prevents an
++                // overlapping return leg from winning on a tie before reaching the cusp.
++                if (t >= 1.f || (t > 0.99f && distance(b.p, p) < 0.025f) ||
++                    (distance(b.p, p) <= lookaheadAt(segment) && tNext > 0.f &&
++                     distance(mix(segment + 1, tNext), p) + 1e-4f < distance(mix(segment, t), p))) {
++                    s = std::max(s, b.s);
++                    ++segment;
++                } else break;
++            }
++        }
++
++        // Arc-length lookahead (not waypoint index): sparse and dense samplings of a
++        // straight line produce the same carrot. Do not look through a hairpin or tiny loop.
++        XY carrot(float lookahead) const {
++            float want = std::min(s + lookahead, length());
++            const auto first = nodes.begin() + segment + 1;
++            const auto cap = std::upper_bound(first, nodes.end(), nodes[segment].totalTurn + 1.75f,
++                                              [](float turn, const ArcNode& a) { return turn < a.totalTurn; });
++            if (cap != nodes.end()) want = std::min(want, cap->s);
++            const auto end =
++                std::lower_bound(first, nodes.end(), want, [](const ArcNode& a, float at) { return a.s < at; });
++            if (end == nodes.end()) return nodes.back().p;
++            const auto i = static_cast<std::size_t>(end - nodes.begin() - 1);
++            return mix(i, std::clamp((want - nodes[i].s) / (end->s - nodes[i].s), 0.f, 1.f));
++        }
++};
++
++// Positive curvature is clockwise for LemLib's 0 = +Y, 90 = +X heading convention.
++inline float curvature(XY p, float heading, XY target) {
++    const float dx = target.x - p.x, dy = target.y - p.y, d2 = dx * dx + dy * dy;
++    return d2 < 1e-8f ? 0.f : 2.f * (std::cos(heading) * dx - std::sin(heading) * dy) / d2;
++}
++} // namespace pluslib_detail
+diff --git a/src/lemlib/chassis/motions/dispatch.cpp b/src/lemlib/chassis/motions/dispatch.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a69500e544dd330e8168a30f4186d229d6bccb3a
+--- /dev/null
++++ b/src/lemlib/chassis/motions/dispatch.cpp
+@@ -0,0 +1,106 @@
++#include "lemlib/chassis/chassis.hpp"
++#include "pros/misc.hpp"
++#include "pros/misc.h"
++#include "pros/rtos.hpp"
++
++namespace lemlib {
++
++// Only the scheduler changes motionRunning from false to true. A caller never
++// passes a borrowed vector or stack reference to an RTOS task. Queue operations
++// use short critical sections; the drive loop never holds the queue mutex.
++void Chassis::dispatchMotion(bool async, std::function<void()> body) {
++    auto job = std::make_shared<MotionJob>(std::move(body), pros::competition::get_status());
++    mutex.take(TIMEOUT_MAX);
++    pendingMotions.push_back(job);
++    if (!workerRunning) {
++        workerRunning = true;
++        auto worker = pros::c::task_create([](void* object) { static_cast<Chassis*>(object)->processMotions(); }, this,
++                                           TASK_PRIORITY_DEFAULT, TASK_STACK_DEPTH_DEFAULT, "PlusLib motion");
++        if (worker == nullptr) {
++            // A failed task creation must not leave a phantom motion or strand a waiter.
++            pendingMotions.pop_back();
++            workerRunning = false;
++            job->done = true;
++        }
++    }
++    mutex.give();
++
++    // As in LemLib, even an async call queued behind another movement waits
++    // for its own turn. Sync additionally waits for this specific job to exit.
++    while (!job->done.load() && !(async && job->started.load())) pros::delay(1);
++}
++
++void Chassis::processMotions() {
++    for (;;) {
++        mutex.take(TIMEOUT_MAX);
++        if (pendingMotions.empty()) {
++            workerRunning = false;
++            mutex.give();
++            return;
++        }
++        auto job = std::move(pendingMotions.front());
++        pendingMotions.pop_front();
++        activeMotion = job;
++        motionCompState = job->compState;
++        motionRunning = !(motionCompState & COMPETITION_DISABLED) && motionCompState == pros::competition::get_status();
++        distTraveled = 0;
++        job->started = true;
++        mutex.give();
++
++        if (motionRunning && pros::competition::get_status() == job->compState) job->body();
++
++        // Clear outputs even on cancellation, invalid paths or a mode change.
++        drivetrain.leftMotors->move(0);
++        drivetrain.rightMotors->move(0);
++        mutex.take(TIMEOUT_MAX);
++        motionRunning = false;
++        distTraveled = -1;
++        activeMotion.reset();
++        const bool finished = pendingMotions.empty();
++        if (finished) workerRunning = false;
++        mutex.give();
++        job->done = true;
++        if (finished) return;
++    }
++}
++
++void Chassis::cancelMotion() {
++    mutex.take(TIMEOUT_MAX);
++    if (activeMotion) motionRunning = false;
++    else if (!pendingMotions.empty()) {
++        pendingMotions.front()->done = true;
++        pendingMotions.pop_front();
++    }
++    mutex.give();
++    pros::delay(10);
++}
++
++void Chassis::cancelAllMotions() {
++    mutex.take(TIMEOUT_MAX);
++    motionRunning = false;
++    for (const auto& job : pendingMotions) job->done = true;
++    pendingMotions.clear();
++    mutex.give();
++    pros::delay(10);
++}
++
++void Chassis::waitUntil(float distance) {
++    mutex.take(TIMEOUT_MAX);
++    const auto job = activeMotion ? activeMotion : (pendingMotions.empty() ? nullptr : pendingMotions.front());
++    mutex.give();
++    // Track a single motion, even if another task queues its successor.
++    while (job && !job->done && (!job->started || distTraveled.load() < distance)) pros::delay(5);
++}
++
++void Chassis::waitUntilDone() {
++    mutex.take(TIMEOUT_MAX);
++    const auto last = pendingMotions.empty() ? activeMotion : pendingMotions.back();
++    const auto first = activeMotion;
++    mutex.give();
++    // A cancel-all can complete queued slots before the active worker stops.
++    while ((first && !first->done) || (last && !last->done)) pros::delay(5);
++}
++
++bool Chassis::isInMotion() const { return motionRunning.load(); }
++
++} // namespace lemlib
+diff --git a/src/lemlib/chassis/motions/moveDistance.cpp b/src/lemlib/chassis/motions/moveDistance.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2369150e3cc081d6667482265440f218d06dc633
+--- /dev/null
++++ b/src/lemlib/chassis/motions/moveDistance.cpp
+@@ -0,0 +1,187 @@
++#include <algorithm>
++#include <cmath>
++#include "lemlib/chassis/chassis.hpp"
++#include "lemlib/timer.hpp"
++#include "lemlib/util.hpp"
++#include "pros/misc.hpp"
++
++namespace {
++bool finitePose(lemlib::Pose p) { return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.theta); }
++
++// Increase magnitude gradually, but let the PID brake immediately rather than
++// slewing through the setpoint. In particular, don't carry a fast pivot into a drive.
++float limitRise(float desired, float previous, float step) {
++    if (previous * desired < 0) previous = 0;
++    return std::fabs(desired) <= std::fabs(previous) ? desired : lemlib::slew(desired, previous, step);
++}
++} // namespace
++
++// Coordinates are field inches. Heading is the fixed physical chassis orientation,
++// in clockwise degrees from +Y, *including* reverse travel. This routine never
++// re-aims at the endpoint; a side shove cannot be corrected without breaking lock.
++// Caller owns the motion reservation and total path budget.
++bool lemlib::Chassis::runStraightSegment(float x, float y, float heading, int timeout, MoveToPointParams p,
++                                         unsigned int compState, std::optional<float> finalHeading, bool turnOnly) {
++    const auto stop = [this] {
++        drivetrain.leftMotors->move(0);
++        drivetrain.rightMotors->move(0);
++    };
++    if (timeout <= 0 || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(heading) ||
++        (finalHeading && !std::isfinite(*finalHeading)) || (turnOnly && !finalHeading) || !std::isfinite(p.maxSpeed) ||
++        !std::isfinite(p.minSpeed) || !std::isfinite(p.earlyExitRange) || p.maxSpeed <= 0) {
++        stop();
++        return false;
++    }
++
++    Timer timer(timeout);
++    const float cap = std::min(p.maxSpeed, 127.0f);
++    const float minimum = std::min(std::fabs(p.minSpeed), cap);
++    const float earlyRange = std::fabs(p.earlyExitRange);
++    const float radians = degToRad(std::remainder(heading, 360.0f));
++    const float ux = std::sin(radians), uy = std::cos(radians);
++    const float alignTolerance =
++        std::clamp(angularSettings.smallError > 0 ? angularSettings.smallError : 2.0f, 0.5f, 3.0f);
++    const float crossTolerance =
++        std::max({0.05f, std::fabs(lateralSettings.smallError), std::fabs(lateralSettings.largeError)});
++    // A locked move never commands an instantaneous full-power pivot out of rest,
++    // even if the original (unlocked) turn controller has slew disabled.
++    const float turnRise = angularSettings.slew > 0 ? angularSettings.slew : 8.0f;
++    Pose previous = getPose();
++    if (!finitePose(previous)) {
++        stop();
++        return false;
++    }
++    const float dx0 = x - previous.x, dy0 = y - previous.y;
++    const float direction = dx0 * ux + dy0 * uy < 0 ? -1.0f : 1.0f;
++    const float initialDistance = std::hypot(dx0, dy0);
++    const bool atPoint = initialDistance <= 1e-4f;
++    enum class Phase { Align, Drive, FinalTurn };
++    Phase phase = (atPoint || turnOnly) ? Phase::FinalTurn : Phase::Align;
++    if (phase == Phase::FinalTurn && !finalHeading) {
++        stop();
++        return true;
++    }
++    bool success = false;
++    float previousTurn = 0, previousLinear = 0;
++#ifdef PLUSLIB_HAS_GAIN_SCHEDULING
++    lateralPID.reset(initialDistance);
++#else
++    lateralPID.reset();
++#endif
++    angularPID.reset();
++    lateralLargeExit.reset();
++    lateralSmallExit.reset();
++    angularLargeExit.reset();
++    angularSmallExit.reset();
++
++    while (motionRunning && !timer.isDone() && pros::competition::get_status() == compState) {
++        const Pose pose = getPose();
++        if (!finitePose(pose)) break;
++        distTraveled += pose.distance(previous);
++        previous = pose;
++        const float error = angleError(phase == Phase::FinalTurn ? *finalHeading : heading, pose.theta, false);
++        if (phase == Phase::FinalTurn) {
++            angularLargeExit.update(error);
++            angularSmallExit.update(error);
++            if (angularLargeExit.getExit() || angularSmallExit.getExit()) {
++                success = true;
++                break;
++            }
++        } else if (phase == Phase::Align && std::fabs(error) <= alignTolerance) {
++            phase = Phase::Drive;
++            // MotionSetpoint heading-hold targets zero heading deviation. Do
++            // not keep the pre-align turn gains while driving along the line.
++#ifdef PLUSLIB_HAS_GAIN_SCHEDULING
++            angularPID.reset(0);
++#else
++            angularPID.reset();
++#endif
++            previousTurn = 0;
++        } else if (phase == Phase::Drive && std::fabs(error) > 12.0f) {
++            // Large disturbances are handled in place, not with an uncontrolled arc.
++            phase = Phase::Align;
++            previousLinear = 0;
++            // Reacquire the requested heading without changing the leg
++            // distance schedule or carrying integral windup across the stop.
++#ifdef PLUSLIB_HAS_GAIN_SCHEDULING
++            angularPID.setMotionSetpoint(error);
++#endif
++#ifdef PLUSLIB_HAS_GAIN_SCHEDULING
++            lateralPID.reset(initialDistance);
++#else
++            lateralPID.reset();
++#endif
++            lateralLargeExit.reset();
++            lateralSmallExit.reset();
++        }
++
++        float turn = std::clamp(angularPID.update(error), -cap, cap);
++        turn = limitRise(turn, previousTurn, turnRise);
++        float linear = 0;
++        if (phase == Phase::Drive) {
++            const float dx = x - pose.x, dy = y - pose.y;
++            const float along = dx * ux + dy * uy;
++            const float cross = dx * uy - dy * ux;
++            const float distanceError = std::hypot(dx, dy);
++            if (!std::isfinite(distanceError) || !std::isfinite(along)) break;
++            lateralSmallExit.update(distanceError);
++            lateralLargeExit.update(distanceError);
++            const bool chainExit = minimum > 0 && direction * along <= earlyRange && std::fabs(cross) <= crossTolerance;
++            // A latched exit flag alone is not sufficient after a shove or a last-moment
++            // heading disturbance. Demand that position and heading are still in band.
++            const bool inSmall = lateralSmallExit.getExit() && distanceError <= std::fabs(lateralSettings.smallError);
++            const bool inLarge = lateralLargeExit.getExit() && distanceError <= std::fabs(lateralSettings.largeError);
++            if ((chainExit || inSmall || inLarge) && std::fabs(error) <= alignTolerance) {
++                if (!finalHeading) {
++                    success = true;
++                    break;
++                }
++                stop();
++                phase = Phase::FinalTurn;
++                previousTurn = previousLinear = 0;
++                angularPID.reset();
++                angularSmallExit.reset();
++                angularLargeExit.reset();
++                pros::delay(10);
++                continue;
++            }
++            linear = std::clamp(lateralPID.update(along), -cap, cap);
++            if (minimum > 0 && linear * direction > 0) linear = direction * std::max(std::fabs(linear), minimum);
++            linear = limitRise(linear, previousLinear, std::fabs(lateralSettings.slew));
++            // Reserve angular authority while bounding both wheel commands.
++            const float room = std::max(0.0f, cap - std::fabs(turn));
++            linear = std::clamp(linear, -room, room);
++        }
++        if (!std::isfinite(turn) || !std::isfinite(linear)) break;
++        previousTurn = turn;
++        previousLinear = linear;
++        if (!motionRunning || pros::competition::get_status() != compState) break;
++        drivetrain.leftMotors->move(linear + turn);
++        drivetrain.rightMotors->move(linear - turn);
++        pros::delay(10);
++    }
++    stop();
++    return success;
++}
++
++void lemlib::Chassis::moveDistance(float distance, float theta, int timeout, MoveDistanceParams params, bool async,
++                                   bool heading_lock) {
++    if (!std::isfinite(distance) || !std::isfinite(theta) || timeout <= 0 || !std::isfinite(params.maxSpeed) ||
++        params.maxSpeed <= 0 || !std::isfinite(params.minSpeed) || !std::isfinite(params.earlyExitRange))
++        return;
++    dispatchMotion(async, [this, distance, theta, timeout, params, heading_lock]() mutable {
++        // Resolve the origin only when our turn in the motion queue begins.
++        const Pose start = getPose();
++        if (distance == 0 || !finitePose(start)) return;
++        params.maxSpeed = std::min(params.maxSpeed, 127.0f);
++        params.minSpeed = std::min(std::fabs(params.minSpeed), params.maxSpeed);
++        params.forwards = params.forwards && distance > 0;
++        const float signedTravel = (params.forwards ? 1.0f : -1.0f) * std::fabs(distance);
++        const float rad = degToRad(std::remainder(theta, 360.0f));
++        const float x = start.x + signedTravel * std::sin(rad);
++        const float y = start.y + signedTravel * std::cos(rad);
++        if (!std::isfinite(x) || !std::isfinite(y)) return;
++        if (heading_lock || params.headingLock) runStraightSegment(x, y, theta, timeout, params, motionCompState);
++        else runPointMotion(x, y, timeout, params);
++    });
++}
+diff --git a/src/lemlib/chassis/motions/moveToPath.cpp b/src/lemlib/chassis/motions/moveToPath.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..103fb78216392bee0ba171c90a81224eacd882d6
+--- /dev/null
++++ b/src/lemlib/chassis/motions/moveToPath.cpp
+@@ -0,0 +1,248 @@
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <utility>
++#include "lemlib/chassis/chassis.hpp"
++#include "lemlib/util.hpp"
++#include "pros/misc.hpp"
++#include "coordinatePathGeometry.hpp"
++#include "waypointParams.hpp"
++
++namespace {
++constexpr unsigned maxPoints = 4096;
++constexpr float pi = 3.14159265358979323846f;
++
++bool validPoints(const std::vector<lemlib::PathPoint>& points, const lemlib::MoveToPathParams& params) {
++    return !points.empty() && points.size() <= maxPoints &&
++           std::all_of(points.begin(), points.end(), [&](const auto& p) {
++               return pluslib_detail::finite({p.x, p.y}) &&
++                      pluslib_detail::validWaypointParams(pluslib_detail::resolveWaypoint(params, p.params));
++           });
++}
++} // namespace
++
++bool lemlib::Chassis::runCoordinatePursuit(const std::vector<PathPoint>& points, int timeout, MoveToPathParams params,
++                                           uint8_t compState, std::size_t terminalLegFirst) {
++    using namespace pluslib_detail;
++    const auto start = pros::millis();
++    auto stop = [&]() {
++        drivetrain.leftMotors->move(0);
++        drivetrain.rightMotors->move(0);
++    };
++    if (timeout <= 0 || !validWaypointParams(params) || !validPoints(points, params) ||
++        !std::isfinite(drivetrain.trackWidth) || drivetrain.trackWidth <= 0) {
++        stop();
++        return false;
++    }
++    const Pose initial = getPose(true);
++    Route route;
++    route.nodes.reserve(points.size() + 1);
++    if (!std::isfinite(initial.theta) || !route.append({initial.x, initial.y})) {
++        stop();
++        return false;
++    }
++    // Each geometric segment maps to its destination, not the lookahead carrot.
++    // Coincident coordinates create no segment and cannot shift later overrides.
++    std::vector<std::uint16_t> destinations;
++    destinations.reserve(points.size());
++    for (std::size_t i = 0; i < points.size(); ++i) {
++        const auto oldSize = route.nodes.size();
++        if (!route.append({points[i].x, points[i].y})) {
++            stop();
++            return false;
++        }
++        if (route.nodes.size() != oldSize) destinations.push_back(static_cast<std::uint16_t>(i));
++    }
++    if (destinations.empty()) {
++        stop();
++        return true;
++    }
++    auto settingsAt = [&](std::size_t segment) {
++        return normalizeWaypointParams(resolveWaypoint(params, points[destinations[segment]].params));
++    };
++    const auto terminal = settingsAt(destinations.size() - 1);
++    const bool small = lateralSettings.smallError > 0 && lateralSettings.smallErrorTimeout > 0;
++    const bool large = lateralSettings.largeError > 0 && lateralSettings.largeErrorTimeout > 0;
++    const float hold = small && large ? std::min(lateralSettings.smallError, lateralSettings.largeError)
++                       : small        ? lateralSettings.smallError
++                       : large        ? lateralSettings.largeError
++                                      : 0.25f;
++    lateralSmallExit.reset();
++    lateralLargeExit.reset();
++    // Latch total planned travel for a motion-setpoint schedule (inches).
++    // The route includes the actual starting pose, not just input knots.
++    // Error-magnitude schedules still select gains from each remaining error.
++#ifdef PLUSLIB_HAS_GAIN_SCHEDULING
++    lateralPID.reset(route.length());
++#else
++    lateralPID.reset();
++#endif
++    angularPID.reset();
++    XY last {initial.x, initial.y};
++    float lastV = 0, lastTurn = 0;
++    bool aligned = true, success = false;
++    while (motionRunning && pros::competition::get_status() == compState &&
++           pros::millis() - start < static_cast<uint32_t>(timeout)) {
++        const auto pose = getPose(true);
++        const XY pos {pose.x, pose.y};
++        if (!finite(pos) || !std::isfinite(pose.theta)) break;
++        distTraveled += distance(pos, last);
++        last = pos;
++        route.advanceWithLookahead(pos, [&](std::size_t segment) {
++            return points[destinations[segment]].params.lookahead.value_or(params.lookahead);
++        });
++        const auto leg = settingsAt(route.segment);
++        const float maxV = leg.maxSpeed, minV = leg.minSpeed;
++        const float endpointError = distance(pos, route.nodes.back().p);
++        const float remaining = std::max(route.length() - route.s, endpointError);
++        const bool smallDone = small && lateralSmallExit.update(remaining);
++        const bool largeDone = large && lateralLargeExit.update(remaining);
++        if (smallDone || largeDone || (!small && !large && remaining <= hold) ||
++            (destinations[route.segment] >= terminalLegFirst && terminal.minSpeed > 0 &&
++             remaining <= terminal.earlyExitRange)) {
++            success = true;
++            break;
++        }
++        if (remaining <= hold) {
++            stop();
++            lastV = lastTurn = 0;
++            pros::delay(10);
++            continue;
++        }
++        const XY target = route.carrot(leg.lookahead);
++        const float heading = pose.theta + (leg.forwards ? 0.f : pi);
++        const float error = std::remainder(std::atan2(target.x - pos.x, target.y - pos.y) - heading, 2 * pi);
++        // Classic pure pursuit is singular for a carrot directly behind the chassis.
++        // Realign before translating, with hysteresis to avoid hunting at the boundary.
++        if (aligned && std::fabs(error) > 1.48f) {
++            aligned = false;
++            // This pivot is a separate angular control phase; use its initial
++            // turn magnitude (degrees) for a motion-setpoint schedule.
++#ifdef PLUSLIB_HAS_GAIN_SCHEDULING
++            angularPID.reset(radToDeg(error));
++#else
++            angularPID.reset();
++#endif
++            lastTurn = 0;
++        }
++        if (!aligned && std::fabs(error) < 0.78f) {
++            aligned = true;
++            // Clear accumulated PID state after stopping for alignment, but
++            // keep the same lateral motion-setpoint anchor through this route.
++#ifdef PLUSLIB_HAS_GAIN_SCHEDULING
++            lateralPID.reset(route.length());
++#else
++            lateralPID.reset();
++#endif
++            lastV = 0;
++        }
++        float left = 0, right = 0;
++        if (!aligned) {
++            float turn = std::clamp(angularPID.update(radToDeg(error)), -maxV, maxV);
++            turn = slew(turn, lastTurn, std::fabs(angularSettings.slew));
++            lastTurn = turn;
++            left = turn;
++            right = -turn;
++        } else {
++            float v = std::clamp(lateralPID.update(remaining), 0.f, maxV);
++            if (v > 0) v = std::max(v, minV);
++            // Limit acceleration, not braking near path end.
++            if (v > lastV) v = slew(v, lastV, std::fabs(lateralSettings.slew));
++            lastV = v;
++            const float bend = pluslib_detail::curvature(pos, heading, target) * drivetrain.trackWidth * 0.5f;
++            const float linear = leg.forwards ? v : -v;
++            left = linear + v * bend;
++            right = linear - v * bend;
++        }
++        if (!std::isfinite(left) || !std::isfinite(right)) break;
++        const float scale = std::max(1.f, std::max(std::fabs(left), std::fabs(right)) / maxV);
++        if (!motionRunning || pros::competition::get_status() != compState) break;
++        drivetrain.leftMotors->move(left / scale);
++        drivetrain.rightMotors->move(right / scale);
++        pros::delay(10);
++    }
++    stop();
++    return success;
++}
++
++void lemlib::Chassis::moveToPath(std::vector<PathPoint> points, int timeout, MoveToPathParams params, bool async,
++                                 bool heading_lock) {
++    using namespace pluslib_detail;
++    if (timeout <= 0 || !validWaypointParams(params) || !validPoints(points, params)) return;
++    // A repeated coordinate has no incoming travel. Ignore its settings after
++    // validating them, including at a mode boundary or at the end of the route.
++    std::size_t kept = 1;
++    for (std::size_t i = 1; i < points.size(); ++i) {
++        const float d = distance({points[kept - 1].x, points[kept - 1].y}, {points[i].x, points[i].y});
++        if (!std::isfinite(d)) return;
++        if (d <= 1e-4f) continue;
++        if (kept != i) points[kept] = points[i];
++        ++kept;
++    }
++    points.resize(kept);
++    params.headingLock = params.headingLock || heading_lock;
++    dispatchMotion(async, [this, points = std::move(points), timeout, params]() {
++        const auto start = pros::millis();
++        const auto compState = motionCompState;
++        const auto remaining = [&]() {
++            const auto elapsed = pros::millis() - start;
++            return !motionRunning || pros::competition::get_status() != compState ||
++                           elapsed >= static_cast<uint32_t>(timeout)
++                       ? 0
++                       : timeout - static_cast<int>(elapsed);
++        };
++        const auto at = [&](std::size_t i) {
++            return normalizeWaypointParams(resolveWaypoint(params, points[i].params));
++        };
++        const auto explicitExit = [&](std::size_t i, const MoveToPathParams& leg) {
++            return points[i].params.earlyExitRange.has_value() && leg.minSpeed > 0 && leg.earlyExitRange > 0;
++        };
++        for (std::size_t i = 0; i < points.size();) {
++            const auto leg = at(i);
++            if (!remaining()) return;
++            if (leg.headingLock) {
++                const auto& target = points[i];
++                const auto pose = getPose();
++                if (!std::isfinite(pose.x) || !std::isfinite(pose.y) || !std::isfinite(pose.theta)) return;
++                const float dx = target.x - pose.x, dy = target.y - pose.y;
++                const float length = std::hypot(dx, dy);
++                if (!std::isfinite(length)) return;
++                if (length > 1e-4f) {
++                    const bool end = i + 1 == points.size() || explicitExit(i, leg);
++                    const MoveToPointParams straight {leg.forwards, leg.maxSpeed,
++                                                      (end || target.params.minSpeed.has_value()) ? leg.minSpeed : 0.f,
++                                                      end ? leg.earlyExitRange : 0.f};
++                    const float heading = radToDeg(std::atan2(dx, dy)) + (leg.forwards ? 0.f : 180.f);
++                    if (!runStraightSegment(target.x, target.y, heading, remaining(), straight, compState)) return;
++                }
++                ++i;
++                continue;
++            }
++
++            // Speeds and lookaheads can change without stopping or resetting a PID.
++            // Only split for a direction/lock transition or a requested early-exit boundary.
++            std::size_t end = i + 1;
++            while (end < points.size()) {
++                const auto next = at(end);
++                if (next.headingLock || next.forwards != leg.forwards || explicitExit(end - 1, at(end - 1))) break;
++                ++end;
++            }
++            // A waypoint-specific exit range belongs to its approach leg. Even an
++            // intentionally huge range must not finish the run from an earlier leg.
++            const auto& terminalOptions = points[end - 1].params;
++            const std::size_t armAt = (terminalOptions.minSpeed || terminalOptions.earlyExitRange) ? end - 1 - i : 0;
++            if (i == 0 && end == points.size()) {
++                runCoordinatePursuit(points, remaining(), params, compState, armAt);
++                return;
++            }
++            std::vector<PathPoint> run(points.begin() + i, points.begin() + end);
++            if (end < points.size() && !explicitExit(end - 1, at(end - 1))) {
++                // Don't cut a direction/lock transition short using the whole path's exit range.
++                run.back().params.earlyExitRange = 0.f;
++                if (!run.back().params.minSpeed) run.back().params.minSpeed = 0.f;
++            }
++            if (!runCoordinatePursuit(run, remaining(), params, compState, armAt)) return;
++            i = end;
++        }
++    });
++}
+diff --git a/src/lemlib/chassis/motions/moveToPoint.cpp b/src/lemlib/chassis/motions/moveToPoint.cpp
+index 2eb7c12b058d18d1b09e435410e589c17e1649b6..1796be9def3c3111dfd06b5e92b12dc688701bc8 100644
+--- a/src/lemlib/chassis/motions/moveToPoint.cpp
++++ b/src/lemlib/chassis/motions/moveToPoint.cpp
+@@ -5,21 +5,25 @@
+ #include "lemlib/util.hpp"
+ #include "pros/misc.hpp"
+ 
+-void lemlib::Chassis::moveToPoint(float x, float y, int timeout, MoveToPointParams params, bool async) {
+-    params.earlyExitRange = fabs(params.earlyExitRange);
+-    this->requestMotionStart();
+-    // were all motions cancelled?
+-    if (!this->motionRunning) return;
+-    // if the function is async, run it in a new task
+-    if (async) {
+-        pros::Task task([&]() { moveToPoint(x, y, timeout, params, false); });
+-        this->endMotion();
+-        pros::delay(10); // delay to give the task time to start
++void lemlib::Chassis::moveToPoint(float x, float y, int timeout, MoveToPointParams params, bool async,
++                                  bool heading_lock) {
++    if (!std::isfinite(x) || !std::isfinite(y) || timeout <= 0 || !std::isfinite(params.maxSpeed) ||
++        params.maxSpeed <= 0 || !std::isfinite(params.minSpeed) || !std::isfinite(params.earlyExitRange))
+         return;
+-    }
+-
++    dispatchMotion(async, [this, x, y, timeout, params, heading_lock]() mutable {
++        params.maxSpeed = std::min(params.maxSpeed, 127.0f);
++        params.minSpeed = std::min(std::fabs(params.minSpeed), params.maxSpeed);
++        if (heading_lock || params.headingLock) {
++            const Pose start = getPose();
++            const float bearing = radToDeg(std::atan2(x - start.x, y - start.y)) + (params.forwards ? 0 : 180);
++            runStraightSegment(x, y, bearing, timeout, params, motionCompState);
++        } else runPointMotion(x, y, timeout, params);
++    });
++}
++
++void lemlib::Chassis::runPointMotion(float x, float y, int timeout, MoveToPointParams params) {
++    params.earlyExitRange = std::fabs(params.earlyExitRange);
+     // reset PIDs and exit conditions
+-    lateralPID.reset();
+     lateralLargeExit.reset();
+     lateralSmallExit.reset();
+     angularPID.reset();
+@@ -31,18 +35,24 @@ void lemlib::Chassis::moveToPoint(float x, float y, int timeout, MoveToPointPara
+     bool close = false;
+     float prevLateralOut = 0; // previous lateral power
+     float prevAngularOut = 0; // previous angular power
+-    const int compState = pros::competition::get_status();
++    const auto compState = motionCompState;
+     std::optional<bool> prevSide = std::nullopt;
+ 
+     // calculate target pose in standard form
+     Pose target(x, y);
+     target.theta = lastPose.angle(target);
+-
++    // Select MotionSetpoint gains using the full initial physical distance, not its heading projection.
++#ifdef PLUSLIB_HAS_GAIN_SCHEDULING
++    lateralPID.reset(lastPose.distance(target));
++#else
++    lateralPID.reset();
++#endif
+     // main loop
+     while (!timer.isDone() && ((!lateralSmallExit.getExit() && !lateralLargeExit.getExit()) || !close) &&
+-           this->motionRunning) {
++           this->motionRunning && pros::competition::get_status() == compState) {
+         // update position
+         const Pose pose = getPose(true, true);
++        if (!std::isfinite(pose.x) || !std::isfinite(pose.y) || !std::isfinite(pose.theta)) break;
+ 
+         // update distance traveled
+         distTraveled += pose.distance(lastPose);
+@@ -54,7 +64,7 @@ void lemlib::Chassis::moveToPoint(float x, float y, int timeout, MoveToPointPara
+         // check if the robot is close enough to the target to start settling
+         if (distTarget < 7.5 && close == false) {
+             close = true;
+-            params.maxSpeed = fmax(fabs(prevLateralOut), 60);
++            params.maxSpeed = std::min(params.maxSpeed, std::max(std::fabs(prevLateralOut), 60.0f));
+         }
+ 
+         // motion chaining
+@@ -115,6 +125,7 @@ void lemlib::Chassis::moveToPoint(float x, float y, int timeout, MoveToPointPara
+         }
+ 
+         // move the drivetrain
++        if (!motionRunning || pros::competition::get_status() != compState) break;
+         drivetrain.leftMotors->move(leftPower);
+         drivetrain.rightMotors->move(rightPower);
+ 
+@@ -125,7 +136,4 @@ void lemlib::Chassis::moveToPoint(float x, float y, int timeout, MoveToPointPara
+     // stop the drivetrain
+     drivetrain.leftMotors->move(0);
+     drivetrain.rightMotors->move(0);
+-    // set distTraveled to -1 to indicate that the function has finished
+-    distTraveled = -1;
+-    this->endMotion();
+-}
+\ No newline at end of file
++}
+diff --git a/src/lemlib/chassis/motions/moveToPose.cpp b/src/lemlib/chassis/motions/moveToPose.cpp
+index 510c6d11e923f3fe70ee60d32b0daa6053707380..2f8f42ab36b2ef32a74e613557b1f78cef92a28e 100644
+--- a/src/lemlib/chassis/motions/moveToPose.cpp
++++ b/src/lemlib/chassis/motions/moveToPose.cpp
+@@ -4,158 +4,186 @@
+ #include "lemlib/timer.hpp"
+ #include "lemlib/util.hpp"
+ #include "pros/misc.hpp"
+-
+-void lemlib::Chassis::moveToPose(float x, float y, float theta, int timeout, MoveToPoseParams params, bool async) {
+-    // take the mutex
+-    this->requestMotionStart();
+-    // were all motions cancelled?
+-    if (!this->motionRunning) return;
+-    // if the function is async, run it in a new task
+-    if (async) {
+-        pros::Task task([&]() { moveToPose(x, y, theta, timeout, params, false); });
+-        this->endMotion();
+-        pros::delay(10); // delay to give the task time to start
++#include "naturalHeading.hpp"
++
++void lemlib::Chassis::moveToPose(float x, float y, float theta, int timeout, MoveToPoseParams params, bool async,
++                                 bool heading_lock) {
++    if (!std::isfinite(x) || !std::isfinite(y) || (!std::isfinite(theta) && theta != pose::natural) || timeout <= 0 ||
++        !std::isfinite(params.maxSpeed) || params.maxSpeed <= 0 || !std::isfinite(params.minSpeed) ||
++        !std::isfinite(params.earlyExitRange) || !std::isfinite(params.lead) ||
++        !std::isfinite(params.horizontalDrift) || params.horizontalDrift < 0)
+         return;
+-    }
+-
+-    // reset PIDs and exit conditions
+-    lateralPID.reset();
+-    lateralLargeExit.reset();
+-    lateralSmallExit.reset();
+-    angularPID.reset();
+-    angularLargeExit.reset();
+-    angularSmallExit.reset();
+-
+-    // calculate target pose in standard form
+-    Pose target(x, y, M_PI_2 - degToRad(theta));
+-    if (!params.forwards) target.theta = fmod(target.theta + M_PI, 2 * M_PI); // backwards movement
+-
+-    // use global horizontalDrift is horizontalDrift is 0
+-    if (params.horizontalDrift == 0) params.horizontalDrift = drivetrain.horizontalDrift;
+-
+-    // initialize vars used between iterations
+-    Pose lastPose = getPose();
+-    distTraveled = 0;
+-    Timer timer(timeout);
+-    bool close = false;
+-    bool lateralSettled = false;
+-    bool prevSameSide = false;
+-    float prevLateralOut = 0; // previous lateral power
+-    float prevAngularOut = 0; // previous angular power
+-    const int compState = pros::competition::get_status();
+-
+-    // main loop
+-    while (!timer.isDone() &&
+-           ((!lateralSettled || (!angularLargeExit.getExit() && !angularSmallExit.getExit())) || !close) &&
+-           this->motionRunning) {
+-        // update position
+-        const Pose pose = getPose(true, true);
+-
+-        // update distance traveled
+-        distTraveled += pose.distance(lastPose);
+-        lastPose = pose;
+-
+-        // calculate distance to the target point
+-        const float distTarget = pose.distance(target);
+-
+-        // check if the robot is close enough to the target to start settling
+-        if (distTarget < 7.5 && close == false) {
+-            close = true;
+-            params.maxSpeed = fmax(fabs(prevLateralOut), 60);
++    dispatchMotion(async, [this, x, y, theta, timeout, params, heading_lock]() mutable {
++        params.maxSpeed = std::min(params.maxSpeed, 127.0f);
++        params.minSpeed = std::min(std::fabs(params.minSpeed), params.maxSpeed);
++        // A queued motion must use its actual starting pose, not the pose when queued.
++        const Pose start = getPose();
++        if (!std::isfinite(start.x) || !std::isfinite(start.y) || !std::isfinite(start.theta)) return;
++        float bearing = start.theta;
++        if (theta == pose::natural || heading_lock || params.headingLock) {
++            const double dx = static_cast<double>(x) - start.x, dy = static_cast<double>(y) - start.y;
++            if (theta == pose::natural && std::hypot(dx, dy) <= pluslib_detail::naturalCoincident) {
++                // No incoming direction and no next point: already at the goal, keep this heading.
++                return;
++            }
++            bearing = pluslib_detail::naturalApproachHeading(start.x, start.y, x, y, params.forwards, start.theta);
++            if (theta == pose::natural) theta = bearing;
+         }
+-
+-        // check if the lateral controller has settled
+-        if (lateralLargeExit.getExit() && lateralSmallExit.getExit()) lateralSettled = true;
+-
+-        // calculate the carrot point
+-        Pose carrot = target - Pose(cos(target.theta), sin(target.theta)) * params.lead * distTarget;
+-        if (close) carrot = target; // settling behavior
+-
+-        // calculate if the robot is on the same side as the carrot point
+-        const bool robotSide =
+-            (pose.y - target.y) * -sin(target.theta) <= (pose.x - target.x) * cos(target.theta) + params.earlyExitRange;
+-        const bool carrotSide = (carrot.y - target.y) * -sin(target.theta) <=
+-                                (carrot.x - target.x) * cos(target.theta) + params.earlyExitRange;
+-        const bool sameSide = robotSide == carrotSide;
+-        // exit if close
+-        if (!sameSide && prevSameSide && close && params.minSpeed != 0) break;
+-        prevSameSide = sameSide;
+-
+-        // calculate error
+-        const float adjustedRobotTheta = params.forwards ? pose.theta : pose.theta + M_PI;
+-        const float angularError =
+-            close ? angleError(adjustedRobotTheta, target.theta) : angleError(adjustedRobotTheta, pose.angle(carrot));
+-        float lateralError = pose.distance(carrot);
+-        // only use cos when settling
+-        // otherwise just multiply by the sign of cos
+-        // maxSlipSpeed takes care of lateralOut
+-        if (close) lateralError *= cos(angleError(pose.theta, pose.angle(carrot)));
+-        else lateralError *= sgn(cos(angleError(pose.theta, pose.angle(carrot))));
+-
+-        // update exit conditions
+-        lateralSmallExit.update(lateralError);
+-        lateralLargeExit.update(lateralError);
+-        angularSmallExit.update(radToDeg(angularError));
+-        angularLargeExit.update(radToDeg(angularError));
+-
+-        // get output from PIDs
+-        float lateralOut = lateralPID.update(lateralError);
+-        float angularOut = angularPID.update(radToDeg(angularError));
+-
+-        // apply restrictions on angular speed
+-        angularOut = std::clamp(angularOut, -params.maxSpeed, params.maxSpeed);
+-
+-        // apply restrictions on lateral speed
+-        lateralOut = std::clamp(lateralOut, -params.maxSpeed, params.maxSpeed);
+-
+-        // constrain lateral output by max accel
+-        if (!close) lateralOut = slew(lateralOut, prevLateralOut, lateralSettings.slew);
+-
+-        // constrain lateral output by the max speed it can travel at without
+-        // slipping
+-        const float radius = 1 / fabs(getCurvature(pose, carrot));
+-        const float maxSlipSpeed(sqrt(params.horizontalDrift * radius * 9.8));
+-        lateralOut = std::clamp(lateralOut, -maxSlipSpeed, maxSlipSpeed);
+-        // prioritize angular movement over lateral movement
+-        const float overturn = fabs(angularOut) + fabs(lateralOut) - params.maxSpeed;
+-        if (overturn > 0) lateralOut -= lateralOut > 0 ? overturn : -overturn;
+-
+-        // prevent moving in the wrong direction
+-        if (params.forwards && !close) lateralOut = std::fmax(lateralOut, 0);
+-        else if (!params.forwards && !close) lateralOut = std::fmin(lateralOut, 0);
+-
+-        // constrain lateral output by the minimum speed
+-        if (params.forwards && lateralOut < fabs(params.minSpeed) && lateralOut > 0) lateralOut = fabs(params.minSpeed);
+-        if (!params.forwards && -lateralOut < fabs(params.minSpeed) && lateralOut < 0)
+-            lateralOut = -fabs(params.minSpeed);
+-
+-        // update previous output
+-        prevAngularOut = angularOut;
+-        prevLateralOut = lateralOut;
+-
+-        infoSink()->debug("lateralOut: {} angularOut: {}", lateralOut, angularOut);
+-
+-        // ratio the speeds to respect the max speed
+-        float leftPower = lateralOut + angularOut;
+-        float rightPower = lateralOut - angularOut;
+-        const float ratio = std::max(std::fabs(leftPower), std::fabs(rightPower)) / params.maxSpeed;
+-        if (ratio > 1) {
+-            leftPower /= ratio;
+-            rightPower /= ratio;
++        if (heading_lock || params.headingLock) {
++            MoveToPointParams line {};
++            line.forwards = params.forwards;
++            line.maxSpeed = params.maxSpeed;
++            line.minSpeed = params.minSpeed;
++            line.earlyExitRange = params.earlyExitRange;
++            runStraightSegment(x, y, bearing, timeout, line, motionCompState, theta);
++            return;
+         }
+ 
+-        // move the drivetrain
+-        drivetrain.leftMotors->move(leftPower);
+-        drivetrain.rightMotors->move(rightPower);
+-
+-        // delay to save resources
+-        pros::delay(10);
+-    }
++        // reset PIDs and exit conditions
++        lateralLargeExit.reset();
++        lateralSmallExit.reset();
++        angularPID.reset();
++        angularLargeExit.reset();
++        angularSmallExit.reset();
++
++        // calculate target pose in standard form
++        Pose target(x, y, M_PI_2 - degToRad(theta));
++        if (!params.forwards) target.theta = fmod(target.theta + M_PI, 2 * M_PI); // backwards movement
++
++        // use global horizontalDrift is horizontalDrift is 0
++        if (params.horizontalDrift == 0) params.horizontalDrift = drivetrain.horizontalDrift;
++
++        // initialize vars used between iterations
++        Pose lastPose = start;
++        // Use endpoint distance, independent of lead/carrot projection. The angular
++        // controller latches its first actual steering error in MotionSetpoint mode.
++#ifdef PLUSLIB_HAS_GAIN_SCHEDULING
++        lateralPID.reset(lastPose.distance(target));
++#else
++        lateralPID.reset();
++#endif
++        distTraveled = 0;
++        Timer timer(timeout);
++        bool close = false;
++        bool lateralSettled = false;
++        bool prevSameSide = false;
++        float prevLateralOut = 0; // previous lateral power
++        float prevAngularOut = 0; // previous angular power
++        const auto compState = motionCompState;
++
++        // main loop
++        while (!timer.isDone() &&
++               ((!lateralSettled || (!angularLargeExit.getExit() && !angularSmallExit.getExit())) || !close) &&
++               this->motionRunning && pros::competition::get_status() == compState) {
++            // update position
++            const Pose pose = getPose(true, true);
++            if (!std::isfinite(pose.x) || !std::isfinite(pose.y) || !std::isfinite(pose.theta)) break;
++
++            // update distance traveled
++            distTraveled += pose.distance(lastPose);
++            lastPose = pose;
++
++            // calculate distance to the target point
++            const float distTarget = pose.distance(target);
++
++            // check if the robot is close enough to the target to start settling
++            if (distTarget < 7.5 && close == false) {
++                close = true;
++                params.maxSpeed = std::min(params.maxSpeed, std::max(std::fabs(prevLateralOut), 60.0f));
++            }
++
++            // check if the lateral controller has settled
++            if (lateralLargeExit.getExit() && lateralSmallExit.getExit()) lateralSettled = true;
++
++            // calculate the carrot point
++            Pose carrot = target - Pose(cos(target.theta), sin(target.theta)) * params.lead * distTarget;
++            if (close) carrot = target; // settling behavior
++
++            // calculate if the robot is on the same side as the carrot point
++            const bool robotSide = (pose.y - target.y) * -sin(target.theta) <=
++                                   (pose.x - target.x) * cos(target.theta) + params.earlyExitRange;
++            const bool carrotSide = (carrot.y - target.y) * -sin(target.theta) <=
++                                    (carrot.x - target.x) * cos(target.theta) + params.earlyExitRange;
++            const bool sameSide = robotSide == carrotSide;
++            // exit if close
++            if (!sameSide && prevSameSide && close && params.minSpeed != 0) break;
++            prevSameSide = sameSide;
++
++            // calculate error
++            const float adjustedRobotTheta = params.forwards ? pose.theta : pose.theta + M_PI;
++            const float angularError = close ? angleError(adjustedRobotTheta, target.theta)
++                                             : angleError(adjustedRobotTheta, pose.angle(carrot));
++            float lateralError = pose.distance(carrot);
++            // only use cos when settling
++            // otherwise just multiply by the sign of cos
++            // maxSlipSpeed takes care of lateralOut
++            if (close) lateralError *= cos(angleError(pose.theta, pose.angle(carrot)));
++            else lateralError *= sgn(cos(angleError(pose.theta, pose.angle(carrot))));
++
++            // update exit conditions
++            lateralSmallExit.update(lateralError);
++            lateralLargeExit.update(lateralError);
++            angularSmallExit.update(radToDeg(angularError));
++            angularLargeExit.update(radToDeg(angularError));
++
++            // get output from PIDs
++            float lateralOut = lateralPID.update(lateralError);
++            float angularOut = angularPID.update(radToDeg(angularError));
++
++            // apply restrictions on angular speed
++            angularOut = std::clamp(angularOut, -params.maxSpeed, params.maxSpeed);
++
++            // apply restrictions on lateral speed
++            lateralOut = std::clamp(lateralOut, -params.maxSpeed, params.maxSpeed);
++
++            // constrain lateral output by max accel
++            if (!close) lateralOut = slew(lateralOut, prevLateralOut, lateralSettings.slew);
++
++            // constrain lateral output by the max speed it can travel at without
++            // slipping
++            const float radius = 1 / fabs(getCurvature(pose, carrot));
++            const float maxSlipSpeed(sqrt(params.horizontalDrift * radius * 9.8));
++            lateralOut = std::clamp(lateralOut, -maxSlipSpeed, maxSlipSpeed);
++            // prioritize angular movement over lateral movement
++            const float overturn = fabs(angularOut) + fabs(lateralOut) - params.maxSpeed;
++            if (overturn > 0) lateralOut -= lateralOut > 0 ? overturn : -overturn;
++
++            // prevent moving in the wrong direction
++            if (params.forwards && !close) lateralOut = std::fmax(lateralOut, 0);
++            else if (!params.forwards && !close) lateralOut = std::fmin(lateralOut, 0);
++
++            // constrain lateral output by the minimum speed
++            if (params.forwards && lateralOut < fabs(params.minSpeed) && lateralOut > 0)
++                lateralOut = fabs(params.minSpeed);
++            if (!params.forwards && -lateralOut < fabs(params.minSpeed) && lateralOut < 0)
++                lateralOut = -fabs(params.minSpeed);
++
++            // update previous output
++            prevAngularOut = angularOut;
++            prevLateralOut = lateralOut;
++
++            infoSink()->debug("lateralOut: {} angularOut: {}", lateralOut, angularOut);
++
++            // ratio the speeds to respect the max speed
++            float leftPower = lateralOut + angularOut;
++            float rightPower = lateralOut - angularOut;
++            const float ratio = std::max(std::fabs(leftPower), std::fabs(rightPower)) / params.maxSpeed;
++            if (ratio > 1) {
++                leftPower /= ratio;
++                rightPower /= ratio;
++            }
++
++            // move the drivetrain
++            if (!motionRunning || pros::competition::get_status() != compState) break;
++            drivetrain.leftMotors->move(leftPower);
++            drivetrain.rightMotors->move(rightPower);
++
++            // delay to save resources
++            pros::delay(10);
++        }
+ 
+-    // stop the drivetrain
+-    drivetrain.leftMotors->move(0);
+-    drivetrain.rightMotors->move(0);
+-    // set distTraveled to -1 to indicate that the function has finished
+-    distTraveled = -1;
+-    this->endMotion();
++        // stop the drivetrain
++        drivetrain.leftMotors->move(0);
++        drivetrain.rightMotors->move(0);
++    });
+ }
+diff --git a/src/lemlib/chassis/motions/moveToPosePath.cpp b/src/lemlib/chassis/motions/moveToPosePath.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f0727f0384bc8f21d2ad3af51a9198d34fab8a7
+--- /dev/null
++++ b/src/lemlib/chassis/motions/moveToPosePath.cpp
+@@ -0,0 +1,269 @@
++#include "lemlib/chassis/chassis.hpp"
++#include "pros/misc.hpp"
++#include "naturalHeading.hpp"
++#include "waypointParams.hpp"
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <limits>
++#include <utility>
++#include <vector>
++
++namespace {
++using lemlib::MoveToPathParams;
++using lemlib::PathPoint;
++using lemlib::Pose;
++using lemlib::PosePathPoint;
++using namespace pluslib_detail;
++
++constexpr double kDegrees = naturalRadiansPerDegree;
++constexpr double kCoincident = naturalCoincident; // inches (route geometry, not positional accuracy)
++constexpr size_t kPointBudget = 4096;
++constexpr double kSampleStep = 1.5; // maximum arc-length increment, inches
++
++bool finitePose(const Pose& pose) {
++    return std::isfinite(pose.x) && std::isfinite(pose.y) && std::isfinite(pose.theta);
++}
++
++enum class Kind { curve, line, pivot };
++
++struct FirstArc {
++        Pose destination;
++        size_t pointCount;
++};
++
++struct PoseRun {
++        Kind kind;
++        std::vector<PathPoint> points;
++        Pose end;
++        MoveToPathParams leg;
++        bool explicitMinimum;
++        bool allowEarly; // explicit early exit requested at this physical waypoint
++        std::optional<FirstArc> firstArc {};
++        size_t terminalLegFirst = 0;
++};
++
++// Cubic Hermite with unit tangent in the chord-length parameter at BOTH ends.
++// The points are in field inches and theta is clockwise from +Y. Reversing
++// changes the travel tangent by 180 degrees; it never changes the desired body heading.
++bool appendHermite(std::vector<PathPoint>& points, const Pose& a, const Pose& b, bool forwards,
++                   const lemlib::PathParamsOverride& options, size_t& total) {
++    const double dx = static_cast<double>(b.x) - a.x;
++    const double dy = static_cast<double>(b.y) - a.y;
++    const double chord = std::hypot(dx, dy);
++    const double t0 = std::remainder(static_cast<double>(a.theta), 360.0) * kDegrees;
++    const double t1 = std::remainder(static_cast<double>(b.theta), 360.0) * kDegrees;
++    const double tangent = forwards ? chord : -chord;
++    const double tx0 = tangent * std::sin(t0), ty0 = tangent * std::cos(t0);
++    const double tx1 = tangent * std::sin(t1), ty1 = tangent * std::cos(t1);
++    // Bezier derivative lies in the convex hull of the three derivative controls.
++    const double maxRate = std::max(chord, std::hypot(3 * dx - tx0 - tx1, 3 * dy - ty0 - ty1));
++    const double needed = std::max(4.0, std::ceil(maxRate / kSampleStep));
++    if (!std::isfinite(needed) || needed > kPointBudget - total) return false;
++    const size_t n = static_cast<size_t>(needed);
++    for (size_t i = 1; i < n; ++i) {
++        const double u = static_cast<double>(i) / n, v = 1.0 - u;
++        const double blend = u * u * (3.0 - 2.0 * u);
++        const double x = a.x + blend * dx + u * v * v * tx0 - u * u * v * tx1;
++        const double y = a.y + blend * dy + u * v * v * ty0 - u * u * v * ty1;
++        if (std::abs(x) > std::numeric_limits<float>::max() || std::abs(y) > std::numeric_limits<float>::max())
++            return false;
++        points.push_back({static_cast<float>(x), static_cast<float>(y), options});
++    }
++    points.push_back({b.x, b.y, options}); // exact knot, including the final requested position
++    total += n;
++    return true;
++}
++
++// Resolve all sentinels in one linear pass. A duplicate-position cluster shares
++// its two adjacent nonzero travel legs; explicit orientations are never rewritten.
++void resolveNatural(const Pose& start, std::vector<PosePathPoint>& knots, const MoveToPathParams& base,
++                    bool headingLock, std::vector<std::optional<float>>& departures) {
++    Pose prev = start;
++    for (size_t i = 0; i < knots.size();) {
++        const auto& a = knots[i];
++        size_t j = i + 1;
++        while (j < knots.size() && std::hypot(double(knots[j].x) - a.x, double(knots[j].y) - a.y) <= kCoincident) ++j;
++        const bool haveIn = std::hypot(double(a.x) - prev.x, double(a.y) - prev.y) > kCoincident;
++        const bool haveOut = j != knots.size();
++        const float in =
++            naturalApproachHeading(prev.x, prev.y, a.x, a.y, a.params.forwards.value_or(base.forwards), prev.theta);
++        const auto& last = knots[j - 1];
++        const float out = haveOut ? naturalApproachHeading(last.x, last.y, knots[j].x, knots[j].y,
++                                                           knots[j].params.forwards.value_or(base.forwards), in)
++                                  : in;
++        const float delta = std::remainder(out - in, 360.0f);
++        // At an almost exact reversal there is no useful shared tangent. Avoid
++        // a Hermite loop: finish facing into the knot, then pivot before leaving.
++        const bool straightCorner = haveIn && haveOut && resolveWaypoint(base, a.params, headingLock).headingLock &&
++                                    resolveWaypoint(base, knots[j].params, headingLock).headingLock;
++        const bool cusp = !straightCorner && haveIn && haveOut && std::fabs(delta) >= 179.0f;
++        float previousHeading = prev.theta;
++        for (size_t k = i; k < j; ++k) {
++            if (knots[k].theta == lemlib::pose::natural) {
++                knots[k].theta = !haveIn && !haveOut           ? previousHeading
++                                 : (!haveIn || straightCorner) ? out
++                                 : cusp                        ? in
++                                                               : in + delta * 0.5f;
++                if (cusp && k + 1 == j) departures[k] = out;
++            }
++            previousHeading = knots[k].theta;
++        }
++        prev = Pose(last.x, last.y, last.theta);
++        i = j;
++    }
++}
++
++// A curve can change tuning continuously but cannot follow contrary drive
++// directions, an in-place pivot, or a locked line with the same controller.
++bool planRuns(const Pose& start, const std::vector<PosePathPoint>& poses, MoveToPathParams base, bool headingLock,
++              const std::vector<std::optional<float>>& departures, std::vector<PoseRun>& out, size_t& total) {
++    Pose prev = start;
++    std::vector<PathPoint> curve;
++    std::optional<FirstArc> firstArc;
++    size_t terminalLegFirst = 0;
++    MoveToPathParams lastLeg = base;
++    bool lastEarly = false;
++    const auto finish = [&] {
++        if (!curve.empty()) {
++            out.push_back({Kind::curve, std::move(curve), prev, lastLeg, false, lastEarly, firstArc, terminalLegFirst});
++            firstArc.reset();
++            curve.clear();
++        }
++    };
++    for (size_t i = 0; i < poses.size(); ++i) {
++        const auto& knot = poses[i];
++        const Pose arrival(knot.x, knot.y, knot.theta);
++        const Pose end(knot.x, knot.y, departures[i].value_or(knot.theta));
++        const auto leg = normalizeWaypointParams(resolveWaypoint(base, knot.params, headingLock));
++        const bool early = knot.params.earlyExitRange.has_value() && leg.minSpeed > 0 && leg.earlyExitRange > 0;
++        const double chord = std::hypot(double(knot.x) - prev.x, double(knot.y) - prev.y);
++        // Reject an unrepresentable drive displacement before any leg starts.
++        if (chord > std::numeric_limits<float>::max()) return false;
++        const bool pivot = chord <= kCoincident;
++        if (leg.headingLock || (!pivot && leg.forwards != lastLeg.forwards)) finish();
++        if (leg.headingLock) {
++            out.push_back({pivot ? Kind::pivot : Kind::line, {}, end, leg, knot.params.minSpeed.has_value(), early});
++        } else if (pivot) {
++            if (std::fabs(std::remainder(double(end.theta) - prev.theta, 360.0)) > 1e-4) {
++                finish();
++                out.push_back({Kind::pivot, {}, end, leg, knot.params.minSpeed.has_value(), early});
++            }
++        } else {
++            if (curve.empty()) {
++                if (total >= kPointBudget) return false;
++                curve.push_back({prev.x, prev.y, knot.params});
++                ++total;
++            }
++            terminalLegFirst = firstArc && (knot.params.minSpeed || knot.params.earlyExitRange) ? curve.size() : 0;
++            if (!appendHermite(curve, prev, arrival, leg.forwards, knot.params, total)) return false;
++            if (!firstArc) firstArc = FirstArc {arrival, curve.size()};
++            lastLeg = leg;
++            lastEarly = early;
++        }
++        prev = end;
++        if (early || departures[i]) finish();
++    }
++    finish();
++    return true;
++}
++
++// Early exit or position tolerance can leave the robot short of the nominal knot.
++// Re-seed only the next curve's first arc at its measured pose. Otherwise the
++// planner would drive back to the skipped knot before starting the new leg.
++bool reseedCurve(PoseRun& run, const Pose& p, size_t& total) {
++    const auto& first = *run.firstArc;
++    const auto& goal = first.destination;
++    const auto settings = run.points.front().params;
++    size_t revised = total - first.pointCount;
++    if (revised >= kPointBudget) return false;
++    std::vector<PathPoint> points {{p.x, p.y, settings}};
++    ++revised;
++    if (std::hypot(double(goal.x) - p.x, double(goal.y) - p.y) > kCoincident &&
++        !appendHermite(points, p, goal, run.leg.forwards, settings, revised))
++        return false;
++    if (run.terminalLegFirst != 0) run.terminalLegFirst = run.terminalLegFirst - first.pointCount + points.size();
++    points.insert(points.end(), run.points.begin() + first.pointCount, run.points.end());
++    run.points.swap(points);
++    total = revised;
++    return true;
++}
++} // namespace
++
++void lemlib::Chassis::moveToPosePath(std::vector<Pose> poses, int timeout, MoveToPosePathParams params, bool async,
++                                     bool heading_lock) {
++    if (timeout <= 0 || poses.empty() || poses.size() > kPointBudget) return;
++    std::vector<PosePathPoint> knots;
++    knots.reserve(poses.size());
++    for (const auto& p : poses) knots.push_back({p.x, p.y, p.theta});
++    moveToPosePath(std::move(knots), timeout, params, async, heading_lock);
++}
++
++void lemlib::Chassis::moveToPosePath(std::vector<PosePathPoint> poses, int timeout, MoveToPosePathParams params,
++                                     bool async, bool heading_lock) {
++    using namespace pluslib_detail;
++    if (timeout <= 0 || poses.empty() || poses.size() > kPointBudget || !validWaypointParams(params)) return;
++    for (const auto& p : poses) {
++        if (!std::isfinite(p.x) || !std::isfinite(p.y) || (!std::isfinite(p.theta) && p.theta != pose::natural) ||
++            !validWaypointParams(resolveWaypoint(params, p.params, heading_lock)))
++            return;
++    }
++
++    dispatchMotion(async, [this, poses = std::move(poses), timeout, params, heading_lock]() mutable {
++        const std::uint32_t startMs = pros::millis();
++        const std::uint8_t state = motionCompState;
++        const auto remaining = [&] {
++            const std::uint32_t elapsed = pros::millis() - startMs;
++            if (!motionRunning || pros::competition::get_status() != state ||
++                elapsed >= static_cast<std::uint32_t>(timeout))
++                return 0;
++            return timeout - static_cast<int>(elapsed);
++        };
++        const Pose start = getPose();
++        if (!finitePose(start)) return;
++        std::vector<std::optional<float>> departures(poses.size());
++        resolveNatural(start, poses, params, heading_lock, departures);
++        std::vector<PoseRun> runs;
++        size_t total = 0;
++        if (!planRuns(start, poses, params, heading_lock, departures, runs, total)) return;
++
++        for (auto& run : runs) {
++            int left = remaining();
++            if (!left) return;
++            auto leg = run.leg;
++            const bool protect = &run != &runs.back() && !run.allowEarly;
++            if (protect) {
++                // The terminal allowance of the whole path must not cause a
++                // premature reverse or pivot at an ordinary interior waypoint.
++                leg.earlyExitRange = 0;
++                if (run.kind != Kind::curve && !run.explicitMinimum) leg.minSpeed = 0;
++            }
++            if (run.kind == Kind::curve) {
++                if (&run != &runs.front()) {
++                    const Pose live = getPose();
++                    if (!finitePose(live) || !reseedCurve(run, live, total)) return;
++                    left = remaining();
++                    if (!left) return;
++                }
++                auto rawBase = params; // clamp only AFTER resolving a waypoint's fields
++                rawBase.forwards = leg.forwards;
++                rawBase.headingLock = false;
++                if (protect) {
++                    if (!run.points.back().params.minSpeed) run.points.back().params.minSpeed = 0;
++                    run.points.back().params.earlyExitRange = 0;
++                }
++                if (!runCoordinatePursuit(run.points, left, rawBase, state, run.terminalLegFirst)) return;
++                left = remaining();
++            }
++            const Pose p = getPose();
++            if (!left || !finitePose(p)) return;
++            const MoveToPointParams straight {leg.forwards, leg.maxSpeed, leg.minSpeed, leg.earlyExitRange};
++            if (run.kind == Kind::line) {
++                if (std::hypot(double(run.end.x) - p.x, double(run.end.y) - p.y) > std::numeric_limits<float>::max())
++                    return;
++                const float body = naturalApproachHeading(p.x, p.y, run.end.x, run.end.y, leg.forwards, p.theta);
++                if (!runStraightSegment(run.end.x, run.end.y, body, left, straight, state, run.end.theta)) return;
++            } else if (!runStraightSegment(p.x, p.y, p.theta, left, straight, state, run.end.theta, true)) return;
++        }
++    });
++}
+diff --git a/src/lemlib/chassis/motions/naturalHeading.hpp b/src/lemlib/chassis/motions/naturalHeading.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..02ae67c68579f1911d7e49632111af81d44ec7de
+--- /dev/null
++++ b/src/lemlib/chassis/motions/naturalHeading.hpp
+@@ -0,0 +1,18 @@
++// Geometry only. Field inches; body bearings in clockwise degrees from +Y.
++#pragma once
++#include <cmath>
++
++namespace pluslib_detail {
++inline constexpr double naturalCoincident = 1e-4;
++inline constexpr double naturalRadiansPerDegree = 0.017453292519943295769;
++
++// For a single target there is no next waypoint. Use the incoming line, or keep
++// the measured body heading when there is no translation to define a bearing.
++inline float naturalApproachHeading(float fromX, float fromY, float toX, float toY, bool forwards,
++                                    float fallbackDegrees) {
++    const double dx = static_cast<double>(toX) - fromX, dy = static_cast<double>(toY) - fromY;
++    if (std::hypot(dx, dy) <= naturalCoincident) return fallbackDegrees;
++    return static_cast<float>(
++        std::remainder(std::atan2(dx, dy) / naturalRadiansPerDegree + (forwards ? 0.0 : 180.0), 360.0));
++}
++} // namespace pluslib_detail
+diff --git a/src/lemlib/chassis/motions/pursuit.cpp b/src/lemlib/chassis/motions/pursuit.cpp
+index b401a8a802c8df3f72f1d7cb50ec4c6f995fb98f..4817fd904dd812bde99ea19525f1e34977092bf6 100644
+--- a/src/lemlib/chassis/motions/pursuit.cpp
++++ b/src/lemlib/chassis/motions/pursuit.cpp
+@@ -4,6 +4,10 @@
+ // https://www.chiefdelphi.com/uploads/default/original/3X/b/e/be0e06de00e07db66f97686505c3f4dde2e332dc.pdf
+ 
+ #include <cmath>
++#include <cerrno>
++#include <cctype>
++#include <cstdlib>
++#include <limits>
+ #include <vector>
+ #include <string>
+ #include "pros/misc.hpp"
+@@ -11,82 +15,40 @@
+ #include "lemlib/chassis/chassis.hpp"
+ #include "lemlib/util.hpp"
+ 
+-/**
+- * @brief function that returns elements in a file line, separated by a delimeter
+- *
+- * @param input the raw string
+- * @param delimeter string separating the elements in the line
+- * @return std::vector<std::string> array of elements read from the file
+- */
+-std::vector<std::string> readElement(const std::string& input, const std::string& delimiter) {
+-    std::string token;
+-    std::string s = input;
+-    std::vector<std::string> output;
+-    size_t pos = 0;
+-
+-    // main loop
+-    while ((pos = s.find(delimiter)) != std::string::npos) { // while there are still delimiters in the string
+-        token = s.substr(0, pos); // processed substring
+-        output.push_back(token);
+-        s.erase(0, pos + delimiter.length()); // remove the read substring
+-    }
+-
+-    output.push_back(s); // add the last element to the returned string
+-
+-    return output;
++namespace {
++// PROS builds do not rely on C++ exceptions. Parse the whole asset before
++// moving: a malformed later row must not execute a valid prefix.
++bool parseCell(const std::string& row, std::size_t& at, float& value) {
++    const char* begin = row.c_str() + at;
++    char* end = nullptr;
++    errno = 0;
++    value = std::strtof(begin, &end);
++    if (end == begin || errno == ERANGE || !std::isfinite(value)) return false;
++    at = static_cast<std::size_t>(end - row.c_str());
++    while (at < row.size() && std::isspace(static_cast<unsigned char>(row[at]))) ++at;
++    return true;
+ }
+ 
+-/**
+- * @brief Convert a string to hex
+- *
+- * @param input the string to convert
+- * @return std::string hexadecimal output
+- */
+-std::string stringToHex(const std::string& input) {
+-    static const char hex_digits[] = "0123456789ABCDEF";
+-
+-    std::string output;
+-    output.reserve(input.length() * 2);
+-    for (unsigned char c : input) {
+-        output.push_back(hex_digits[c >> 4]);
+-        output.push_back(hex_digits[c & 15]);
+-    }
+-    return output;
+-}
+-
+-/**
+- * @brief Get a path from the sd card
+- *
+- * @param filePath The file to read from
+- * @return std::vector<lemlib::Pose> vector of points on the path
+- */
+ std::vector<lemlib::Pose> getData(const asset& path) {
+-    std::vector<lemlib::Pose> robotPath;
+-
+-    // format data from the asset
+-    const std::string data(reinterpret_cast<char*>(path.buf), path.size);
+-    const std::vector<std::string> dataLines = readElement(data, "\n");
+-
+-    // read the points until 'endData' is read
+-    for (std::string line : dataLines) {
+-        lemlib::infoSink()->debug("read raw line {}", stringToHex(line));
+-        if (line == "endData" || line == "endData\r") break;
+-        const std::vector<std::string> pointInput = readElement(line, ", "); // parse line
+-        // check if the line was read correctly
+-        if (pointInput.size() != 3) {
+-            lemlib::infoSink()->error("Failed to read path file! Are you using the right format? Raw line: {}",
+-                                      stringToHex(line));
+-            break;
+-        }
+-        lemlib::Pose pathPoint(0, 0);
+-        pathPoint.x = std::stof(pointInput.at(0)); // x position
+-        pathPoint.y = std::stof(pointInput.at(1)); // y position
+-        pathPoint.theta = std::stof(pointInput.at(2)); // velocity
+-        robotPath.push_back(pathPoint); // save data
+-        lemlib::infoSink()->debug("read point {}", pathPoint);
++    const std::string data(reinterpret_cast<const char*>(path.buf), path.size);
++    std::vector<lemlib::Pose> result;
++    for (std::size_t start = 0; start < data.size();) {
++        const auto end = data.find('\n', start);
++        std::string row = data.substr(start, end == std::string::npos ? data.size() - start : end - start);
++        if (!row.empty() && row.back() == '\r') row.pop_back();
++        if (row == "endData") return result; // export metadata can follow
++        std::size_t at = 0;
++        lemlib::Pose sample(0, 0, 0);
++        if (!parseCell(row, at, sample.x) || at >= row.size() || row[at++] != ',' || !parseCell(row, at, sample.y) ||
++            at >= row.size() || row[at++] != ',' || !parseCell(row, at, sample.theta) || at != row.size())
++            return {};
++        result.push_back(sample);
++        if (end == std::string::npos) break;
++        start = end + 1;
+     }
+-
+-    return robotPath;
++    // Hand-authored files may omit endData if a zero-speed endpoint is present.
++    if (result.empty() || result.back().theta != 0) return {};
++    return result;
+ }
+ 
+ /**
+@@ -96,9 +58,9 @@ std::vector<lemlib::Pose> getData(const asset& path) {
+  * @param path the path to follow
+  * @return int index to the closest point
+  */
+-int findClosest(lemlib::Pose pose, std::vector<lemlib::Pose> path) {
+-    int closestPoint;
+-    float closestDist = infinity();
++int findClosest(lemlib::Pose pose, const std::vector<lemlib::Pose>& path) {
++    int closestPoint = 0;
++    float closestDist = std::numeric_limits<float>::infinity();
+ 
+     // loop through all path points
+     for (int i = 0; i < path.size(); i++) {
+@@ -132,7 +94,7 @@ float circleIntersect(lemlib::Pose p1, lemlib::Pose p2, lemlib::Pose pose, float
+     float discriminant = b * b - 4 * a * c;
+ 
+     // if a possible intersection was found
+-    if (discriminant >= 0) {
++    if (a > 0 && discriminant >= 0) {
+         discriminant = sqrt(discriminant);
+         float t1 = (-b - discriminant) / (2 * a);
+         float t2 = (-b + discriminant) / (2 * a);
+@@ -155,8 +117,8 @@ float circleIntersect(lemlib::Pose p1, lemlib::Pose p2, lemlib::Pose pose, float
+  * @param closest - the index of the point closest to the robot
+  * @param lookaheadDist - the lookahead distance of the algorithm
+  */
+-lemlib::Pose lookaheadPoint(lemlib::Pose lastLookahead, lemlib::Pose pose, std::vector<lemlib::Pose> path, int closest,
+-                            float lookaheadDist) {
++lemlib::Pose lookaheadPoint(lemlib::Pose lastLookahead, lemlib::Pose pose, const std::vector<lemlib::Pose>& path,
++                            int closest, float lookaheadDist) {
+     // optimizations applied:
+     // only consider intersections that have an index greater than or equal to the point closest
+     // to the robot
+@@ -189,115 +151,121 @@ lemlib::Pose lookaheadPoint(lemlib::Pose lastLookahead, lemlib::Pose pose, std::
+  * @return float curvature
+  */
+ float findLookaheadCurvature(lemlib::Pose pose, float heading, lemlib::Pose lookahead) {
+-    // calculate whether the robot is on the left or right side of the circle
+-    float side = lemlib::sgn(std::sin(heading) * (lookahead.x - pose.x) - std::cos(heading) * (lookahead.y - pose.y));
+-    // calculate center point and radius
+-    float a = -std::tan(heading);
+-    float c = std::tan(heading) * pose.x - pose.y;
+-    float x = std::fabs(a * lookahead.x + lookahead.y + c) / std::sqrt((a * a) + 1);
+-    float d = std::hypot(lookahead.x - pose.x, lookahead.y - pose.y);
+-
+-    // return curvature
+-    return side * ((2 * x) / (d * d));
++    const float dx = lookahead.x - pose.x, dy = lookahead.y - pose.y;
++    const float dist2 = dx * dx + dy * dy;
++    return dist2 > 1e-8f ? 2 * (std::sin(heading) * dx - std::cos(heading) * dy) / dist2 : 0;
+ }
+-
+-void lemlib::Chassis::follow(const asset& path, float lookahead, int timeout, bool forwards, bool async) {
+-    this->requestMotionStart();
+-    // were all motions cancelled?
+-    if (!this->motionRunning) return;
+-    // if the function is async, run it in a new task
+-    if (async) {
+-        pros::Task task([&]() { follow(path, lookahead, timeout, forwards, false); });
+-        this->endMotion();
+-        pros::delay(10); // delay to give the task time to start
+-        return;
+-    }
+-
+-    std::vector<lemlib::Pose> pathPoints = getData(path); // get list of path points
+-    if (pathPoints.size() == 0) {
+-        infoSink()->error("No points in path! Do you have the right format? Skipping motion");
+-        // set distTraveled to -1 to indicate that the function has finished
+-        distTraveled = -1;
+-        // give the mutex back
+-        this->endMotion();
++} // namespace
++
++void lemlib::Chassis::follow(const asset& path, float lookahead, int timeout, bool forwards, bool async,
++                             bool heading_lock) {
++    if (!path.buf || path.size == 0 || timeout <= 0 || !std::isfinite(lookahead) || lookahead <= 0) return;
++    // Own parsed samples even for a caller-provided buffer whose lifetime ends on return.
++    auto pathPoints = getData(path);
++    if (pathPoints.empty()) {
++        infoSink()->error("Empty or malformed path asset; skipping motion");
+         return;
+     }
+-    Pose pose = this->getPose(true);
+-    Pose lastPose = pose;
+-    Pose lookaheadPose(0, 0, 0);
+-    Pose lastLookahead = pathPoints.at(0);
+-    lastLookahead.theta = 0;
+-    float curvature;
+-    float targetVel;
+-    float prevLeftVel = 0;
+-    float prevRightVel = 0;
+-    int closestPoint;
+-    float leftInput = 0;
+-    float rightInput = 0;
+-    float prevVel = 0;
+-    int compState = pros::competition::get_status();
+-    distTraveled = 0;
+-
+-    // loop until the robot is within the end tolerance
+-    for (int i = 0; i < timeout / 10 && pros::competition::get_status() == compState && this->motionRunning; i++) {
+-        // get the current position of the robot
+-        pose = this->getPose(true);
+-        if (!forwards) pose.theta -= M_PI;
+-
+-        // update completion vars
+-        distTraveled += pose.distance(lastPose);
+-        lastPose = pose;
+-
+-        // find the closest point on the path to the robot
+-        closestPoint = findClosest(pose, pathPoints);
+-        // if the robot is at the end of the path, then stop
+-        if (pathPoints.at(closestPoint).theta == 0) break;
+-
+-        // find the lookahead point
+-        lookaheadPose = lookaheadPoint(lastLookahead, pose, pathPoints, closestPoint, lookahead);
+-        lastLookahead = lookaheadPose; // update last lookahead position
+-
+-        // get the curvature of the arc between the robot and the lookahead point
+-        float curvatureHeading = M_PI / 2 - pose.theta;
+-        curvature = findLookaheadCurvature(pose, curvatureHeading, lookaheadPose);
+-
+-        // get the target velocity of the robot
+-        targetVel = pathPoints.at(closestPoint).theta;
+-        targetVel = slew(targetVel, prevVel, lateralSettings.slew);
+-        prevVel = targetVel;
+-
+-        // calculate target left and right velocities
+-        float targetLeftVel = targetVel * (2 + curvature * drivetrain.trackWidth) / 2;
+-        float targetRightVel = targetVel * (2 - curvature * drivetrain.trackWidth) / 2;
+-
+-        // ratio the speeds to respect the max speed
+-        float ratio = std::max(std::fabs(targetLeftVel), std::fabs(targetRightVel)) / 127;
+-        if (ratio > 1) {
+-            targetLeftVel /= ratio;
+-            targetRightVel /= ratio;
++    dispatchMotion(async, [this, pathPoints = std::move(pathPoints), lookahead, timeout, forwards, heading_lock]() {
++        if (heading_lock) {
++            const std::uint32_t start = pros::millis();
++            MoveToPointParams leg {};
++            leg.forwards = forwards;
++            float speed = std::fabs(pathPoints.front().theta);
++            for (const Pose& point : pathPoints) {
++                const auto elapsed = pros::millis() - start;
++                if (!motionRunning || pros::competition::get_status() != motionCompState ||
++                    elapsed >= static_cast<std::uint32_t>(timeout) || !std::isfinite(speed) ||
++                    !std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.theta))
++                    return;
++                const Pose p = getPose();
++                if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.theta)) return;
++                const float dx = point.x - p.x, dy = point.y - p.y;
++                if (std::hypot(dx, dy) > 1e-4f) {
++                    if (speed <= 0) return;
++                    leg.maxSpeed = std::min(speed, 127.0f);
++                    const float bearing = radToDeg(std::atan2(dx, dy)) + (forwards ? 0.0f : 180.0f);
++                    if (!runStraightSegment(point.x, point.y, bearing, timeout - static_cast<int>(elapsed), leg,
++                                            motionCompState))
++                        return;
++                }
++                speed = std::fabs(point.theta);
++                if (speed == 0) return;
++            }
++            return;
+         }
+-
+-        // update previous velocities
+-        prevLeftVel = targetLeftVel;
+-        prevRightVel = targetRightVel;
+-
+-        // move the drivetrain
+-        if (forwards) {
+-            drivetrain.leftMotors->move(targetLeftVel);
+-            drivetrain.rightMotors->move(targetRightVel);
+-        } else {
+-            drivetrain.leftMotors->move(-targetRightVel);
+-            drivetrain.rightMotors->move(-targetLeftVel);
++        Pose pose = this->getPose(true);
++        Pose lastPose = pose;
++        Pose lookaheadPose(0, 0, 0);
++        Pose lastLookahead = pathPoints.at(0);
++        lastLookahead.theta = 0;
++        // Traditional asset pursuit uses its authored velocity profile and
++        // geometric curvature directly, not lateral or angular PID feedback.
++        // PID gain schedules apply to the heading-locked path above or to
++        // moveToPath/moveToPosePath rather than changing these authored speeds.
++        float curvature;
++        float targetVel;
++        int closestPoint;
++        float leftInput = 0;
++        float rightInput = 0;
++        float prevVel = 0;
++        const auto compState = motionCompState;
++        distTraveled = 0;
++
++        // loop until the robot is within the end tolerance
++        for (int i = 0; i < timeout / 10 && pros::competition::get_status() == compState && this->motionRunning; i++) {
++            // get the current position of the robot
++            pose = this->getPose(true);
++            if (!forwards) pose.theta -= M_PI;
++
++            // update completion vars
++            distTraveled += pose.distance(lastPose);
++            lastPose = pose;
++
++            // find the closest point on the path to the robot
++            closestPoint = findClosest(pose, pathPoints);
++            // if the robot is at the end of the path, then stop
++            if (pathPoints.at(closestPoint).theta == 0) break;
++
++            // find the lookahead point
++            lookaheadPose = lookaheadPoint(lastLookahead, pose, pathPoints, closestPoint, lookahead);
++            lastLookahead = lookaheadPose; // update last lookahead position
++
++            // get the curvature of the arc between the robot and the lookahead point
++            float curvatureHeading = M_PI / 2 - pose.theta;
++            curvature = findLookaheadCurvature(pose, curvatureHeading, lookaheadPose);
++
++            // get the target velocity of the robot
++            targetVel = pathPoints.at(closestPoint).theta;
++            targetVel = slew(targetVel, prevVel, lateralSettings.slew);
++            prevVel = targetVel;
++
++            // calculate target left and right velocities
++            float targetLeftVel = targetVel * (2 + curvature * drivetrain.trackWidth) / 2;
++            float targetRightVel = targetVel * (2 - curvature * drivetrain.trackWidth) / 2;
++
++            // ratio the speeds to respect the max speed
++            float ratio = std::max(std::fabs(targetLeftVel), std::fabs(targetRightVel)) / 127;
++            if (ratio > 1) {
++                targetLeftVel /= ratio;
++                targetRightVel /= ratio;
++            }
++
++            if (!motionRunning || pros::competition::get_status() != compState) break;
++            // move the drivetrain
++            if (forwards) {
++                drivetrain.leftMotors->move(targetLeftVel);
++                drivetrain.rightMotors->move(targetRightVel);
++            } else {
++                drivetrain.leftMotors->move(-targetRightVel);
++                drivetrain.rightMotors->move(-targetLeftVel);
++            }
++
++            pros::delay(10);
+         }
+ 
+-        pros::delay(10);
+-    }
+-
+-    // stop the robot
+-    drivetrain.leftMotors->move(0);
+-    drivetrain.rightMotors->move(0);
+-    // set distTraveled to -1 to indicate that the function has finished
+-    distTraveled = -1;
+-    // give the mutex back
+-    this->endMotion();
++        // stop the robot
++        drivetrain.leftMotors->move(0);
++        drivetrain.rightMotors->move(0);
++    });
+ }
+diff --git a/src/lemlib/chassis/motions/swingToHeading.cpp b/src/lemlib/chassis/motions/swingToHeading.cpp
+index 9a2d651b4798616669627fed946375b081c8ce45..23cd9139a282904bf127d265903d77bf275bc335 100644
+--- a/src/lemlib/chassis/motions/swingToHeading.cpp
++++ b/src/lemlib/chassis/motions/swingToHeading.cpp
+@@ -8,99 +8,90 @@
+ void lemlib::Chassis::swingToHeading(float theta, DriveSide lockedSide, int timeout, SwingToHeadingParams params,
+                                      bool async) {
+     params.minSpeed = fabs(params.minSpeed);
+-    this->requestMotionStart();
+-    // were all motions cancelled?
+-    if (!this->motionRunning) return;
+-    // if the function is async, run it in a new task
+-    if (async) {
+-        pros::Task task([&]() { swingToHeading(theta, lockedSide, timeout, params, false); });
+-        this->endMotion();
+-        pros::delay(10); // delay to give the task time to start
+-        return;
+-    }
+-    float targetTheta;
+-    float deltaTheta;
+-    float motorPower;
+-    float prevMotorPower = 0;
+-    float startTheta = getPose().theta;
+-    bool settling = false;
+-    std::optional<float> prevRawDeltaTheta = std::nullopt;
+-    std::optional<float> prevDeltaTheta = std::nullopt;
+-    std::uint8_t compState = pros::competition::get_status();
+-    distTraveled = 0;
+-    Timer timer(timeout);
+-    angularLargeExit.reset();
+-    angularSmallExit.reset();
+-    angularPID.reset();
+-    // get original braking mode of that side of the drivetrain so we can set it back to it after this motion ends
+-    pros::MotorBrake brakeMode = (lockedSide == DriveSide::LEFT)
+-                                     ? this->drivetrain.leftMotors->get_brake_mode_all().at(0)
+-                                     : this->drivetrain.rightMotors->get_brake_mode_all().at(0);
+-    // set brake mode of the locked side to hold
+-    if (lockedSide == DriveSide::LEFT) this->drivetrain.leftMotors->set_brake_mode_all(pros::E_MOTOR_BRAKE_HOLD);
+-    else this->drivetrain.rightMotors->set_brake_mode_all(pros::E_MOTOR_BRAKE_HOLD);
++    dispatchMotion(async, [this, theta, lockedSide, timeout, params]() mutable {
++        float targetTheta;
++        float deltaTheta;
++        float motorPower;
++        float prevMotorPower = 0;
++        float startTheta = getPose().theta;
++        bool settling = false;
++        std::optional<float> prevRawDeltaTheta = std::nullopt;
++        std::optional<float> prevDeltaTheta = std::nullopt;
++        const std::uint8_t compState = motionCompState;
++        distTraveled = 0;
++        Timer timer(timeout);
++        angularLargeExit.reset();
++        angularSmallExit.reset();
++        angularPID.reset();
++        // get original braking mode of that side of the drivetrain so we can set it back to it after this motion ends
++        pros::MotorBrake brakeMode = (lockedSide == DriveSide::LEFT)
++                                         ? this->drivetrain.leftMotors->get_brake_mode_all().at(0)
++                                         : this->drivetrain.rightMotors->get_brake_mode_all().at(0);
++        // set brake mode of the locked side to hold
++        if (lockedSide == DriveSide::LEFT) this->drivetrain.leftMotors->set_brake_mode_all(pros::E_MOTOR_BRAKE_HOLD);
++        else this->drivetrain.rightMotors->set_brake_mode_all(pros::E_MOTOR_BRAKE_HOLD);
+ 
+-    // main loop
+-    while (!timer.isDone() && !angularLargeExit.getExit() && !angularSmallExit.getExit() && this->motionRunning) {
+-        // update variables
+-        Pose pose = getPose();
+-        pose.theta = fmod(pose.theta, 360);
++        // main loop
++        while (!timer.isDone() && !angularLargeExit.getExit() && !angularSmallExit.getExit() && this->motionRunning &&
++               pros::competition::get_status() == compState) {
++            // update variables
++            Pose pose = getPose();
++            pose.theta = fmod(pose.theta, 360);
+ 
+-        // update completion vars
+-        distTraveled = fabs(angleError(pose.theta, startTheta, false));
+-        targetTheta = theta;
++            // update completion vars
++            distTraveled = fabs(angleError(pose.theta, startTheta, false));
++            targetTheta = theta;
+ 
+-        // check if settling
+-        const float rawDeltaTheta = angleError(targetTheta, pose.theta, false);
+-        if (prevRawDeltaTheta == std::nullopt) prevRawDeltaTheta = rawDeltaTheta;
+-        if (sgn(rawDeltaTheta) != sgn(prevRawDeltaTheta)) settling = true;
+-        prevRawDeltaTheta = rawDeltaTheta;
++            // check if settling
++            const float rawDeltaTheta = angleError(targetTheta, pose.theta, false);
++            if (prevRawDeltaTheta == std::nullopt) prevRawDeltaTheta = rawDeltaTheta;
++            if (sgn(rawDeltaTheta) != sgn(prevRawDeltaTheta)) settling = true;
++            prevRawDeltaTheta = rawDeltaTheta;
+ 
+-        // calculate deltaTheta
+-        if (settling) deltaTheta = angleError(targetTheta, pose.theta, false);
+-        else deltaTheta = angleError(targetTheta, pose.theta, false, params.direction);
+-        if (prevDeltaTheta == std::nullopt) prevDeltaTheta = deltaTheta;
++            // calculate deltaTheta
++            if (settling) deltaTheta = angleError(targetTheta, pose.theta, false);
++            else deltaTheta = angleError(targetTheta, pose.theta, false, params.direction);
++            if (prevDeltaTheta == std::nullopt) prevDeltaTheta = deltaTheta;
+ 
+-        // motion chaining
+-        if (params.minSpeed != 0 && fabs(deltaTheta) < params.earlyExitRange) break;
+-        if (params.minSpeed != 0 && sgn(deltaTheta) != sgn(prevDeltaTheta)) break;
++            // motion chaining
++            if (params.minSpeed != 0 && fabs(deltaTheta) < params.earlyExitRange) break;
++            if (params.minSpeed != 0 && sgn(deltaTheta) != sgn(prevDeltaTheta)) break;
+ 
+-        // calculate the speed
+-        motorPower = angularPID.update(deltaTheta);
+-        angularLargeExit.update(deltaTheta);
+-        angularSmallExit.update(deltaTheta);
++            // calculate the speed
++            motorPower = angularPID.update(deltaTheta);
++            angularLargeExit.update(deltaTheta);
++            angularSmallExit.update(deltaTheta);
+ 
+-        // cap the speed
+-        if (motorPower > params.maxSpeed) motorPower = params.maxSpeed;
+-        else if (motorPower < -params.maxSpeed) motorPower = -params.maxSpeed;
+-        if (fabs(deltaTheta) > 20) motorPower = slew(motorPower, prevMotorPower, angularSettings.slew);
+-        if (motorPower < 0 && motorPower > -params.minSpeed) motorPower = -params.minSpeed;
+-        else if (motorPower > 0 && motorPower < params.minSpeed) motorPower = params.minSpeed;
+-        prevMotorPower = motorPower;
++            // cap the speed
++            if (motorPower > params.maxSpeed) motorPower = params.maxSpeed;
++            else if (motorPower < -params.maxSpeed) motorPower = -params.maxSpeed;
++            if (fabs(deltaTheta) > 20) motorPower = slew(motorPower, prevMotorPower, angularSettings.slew);
++            if (motorPower < 0 && motorPower > -params.minSpeed) motorPower = -params.minSpeed;
++            else if (motorPower > 0 && motorPower < params.minSpeed) motorPower = params.minSpeed;
++            prevMotorPower = motorPower;
+ 
+-        infoSink()->debug("Turn Motor Power: {} ", motorPower);
++            infoSink()->debug("Turn Motor Power: {} ", motorPower);
+ 
+-        // move the drivetrain
+-        if (lockedSide == DriveSide::LEFT) {
+-            drivetrain.rightMotors->move(-motorPower);
+-            drivetrain.leftMotors->brake();
+-        } else {
+-            drivetrain.leftMotors->move(motorPower);
+-            drivetrain.rightMotors->brake();
+-        }
++            if (!motionRunning || pros::competition::get_status() != compState) break;
++            // move the drivetrain
++            if (lockedSide == DriveSide::LEFT) {
++                drivetrain.rightMotors->move(-motorPower);
++                drivetrain.leftMotors->brake();
++            } else {
++                drivetrain.leftMotors->move(motorPower);
++                drivetrain.rightMotors->brake();
++            }
+ 
+-        // delay to save resources
+-        pros::delay(10);
+-    }
++            // delay to save resources
++            pros::delay(10);
++        }
+ 
+-    // set the brake mode of the locked side of the drivetrain to its
+-    // original value
+-    if (lockedSide == DriveSide::LEFT) this->drivetrain.leftMotors->set_brake_mode_all(brakeMode);
+-    else this->drivetrain.rightMotors->set_brake_mode_all(brakeMode);
+-    // stop the drivetrain
+-    drivetrain.leftMotors->move(0);
+-    drivetrain.rightMotors->move(0);
+-    // set distTraveled to -1 to indicate that the function has finished
+-    distTraveled = -1;
+-    this->endMotion();
+-}
+\ No newline at end of file
++        // set the brake mode of the locked side of the drivetrain to its
++        // original value
++        if (lockedSide == DriveSide::LEFT) this->drivetrain.leftMotors->set_brake_mode_all(brakeMode);
++        else this->drivetrain.rightMotors->set_brake_mode_all(brakeMode);
++        // stop the drivetrain
++        drivetrain.leftMotors->move(0);
++        drivetrain.rightMotors->move(0);
++    });
++}
+diff --git a/src/lemlib/chassis/motions/swingToPoint.cpp b/src/lemlib/chassis/motions/swingToPoint.cpp
+index 7874e65c506cd70ba65a5da4048e739a811c511c..5d01b4bf4298955805aab9fc86eb0738377ee17f 100644
+--- a/src/lemlib/chassis/motions/swingToPoint.cpp
++++ b/src/lemlib/chassis/motions/swingToPoint.cpp
+@@ -8,101 +8,92 @@
+ void lemlib::Chassis::swingToPoint(float x, float y, DriveSide lockedSide, int timeout, SwingToPointParams params,
+                                    bool async) {
+     params.minSpeed = fabs(params.minSpeed);
+-    this->requestMotionStart();
+-    // were all motions cancelled?
+-    if (!this->motionRunning) return;
+-    // if the function is async, run it in a new task
+-    if (async) {
+-        pros::Task task([&]() { swingToPoint(x, y, lockedSide, timeout, params, false); });
+-        this->endMotion();
+-        pros::delay(10); // delay to give the task time to start
+-        return;
+-    }
+-    float targetTheta;
+-    float deltaX, deltaY, deltaTheta;
+-    float motorPower;
+-    float prevMotorPower = 0;
+-    float startTheta = getPose().theta;
+-    bool settling = false;
+-    std::optional<float> prevRawDeltaTheta = std::nullopt;
+-    std::optional<float> prevDeltaTheta = std::nullopt;
+-    std::uint8_t compState = pros::competition::get_status();
+-    distTraveled = 0;
+-    Timer timer(timeout);
+-    angularLargeExit.reset();
+-    angularSmallExit.reset();
+-    angularPID.reset();
+-    // get original braking mode of that side of the drivetrain so we can set it back to it after this motion ends
+-    pros::MotorBrake brakeMode = (lockedSide == DriveSide::LEFT)
+-                                     ? this->drivetrain.leftMotors->get_brake_mode_all().at(0)
+-                                     : this->drivetrain.rightMotors->get_brake_mode_all().at(0);
+-    // set brake mode of the locked side to hold
+-    if (lockedSide == DriveSide::LEFT) this->drivetrain.leftMotors->set_brake_mode_all(pros::E_MOTOR_BRAKE_HOLD);
+-    else this->drivetrain.rightMotors->set_brake_mode_all(pros::E_MOTOR_BRAKE_HOLD);
++    dispatchMotion(async, [this, x, y, lockedSide, timeout, params]() mutable {
++        float targetTheta;
++        float deltaX, deltaY, deltaTheta;
++        float motorPower;
++        float prevMotorPower = 0;
++        float startTheta = getPose().theta;
++        bool settling = false;
++        std::optional<float> prevRawDeltaTheta = std::nullopt;
++        std::optional<float> prevDeltaTheta = std::nullopt;
++        const std::uint8_t compState = motionCompState;
++        distTraveled = 0;
++        Timer timer(timeout);
++        angularLargeExit.reset();
++        angularSmallExit.reset();
++        angularPID.reset();
++        // get original braking mode of that side of the drivetrain so we can set it back to it after this motion ends
++        pros::MotorBrake brakeMode = (lockedSide == DriveSide::LEFT)
++                                         ? this->drivetrain.leftMotors->get_brake_mode_all().at(0)
++                                         : this->drivetrain.rightMotors->get_brake_mode_all().at(0);
++        // set brake mode of the locked side to hold
++        if (lockedSide == DriveSide::LEFT) this->drivetrain.leftMotors->set_brake_mode_all(pros::E_MOTOR_BRAKE_HOLD);
++        else this->drivetrain.rightMotors->set_brake_mode_all(pros::E_MOTOR_BRAKE_HOLD);
+ 
+-    // main loop
+-    while (!timer.isDone() && !angularLargeExit.getExit() && !angularSmallExit.getExit() && this->motionRunning) {
+-        // update variables
+-        Pose pose = getPose();
+-        pose.theta = (params.forwards) ? fmod(pose.theta, 360) : fmod(pose.theta - 180, 360);
++        // main loop
++        while (!timer.isDone() && !angularLargeExit.getExit() && !angularSmallExit.getExit() && this->motionRunning &&
++               pros::competition::get_status() == compState) {
++            // update variables
++            Pose pose = getPose();
++            pose.theta = (params.forwards) ? fmod(pose.theta, 360) : fmod(pose.theta - 180, 360);
+ 
+-        // update completion vars
+-        distTraveled = fabs(angleError(pose.theta, startTheta, false));
++            // update completion vars
++            distTraveled = fabs(angleError(pose.theta, startTheta, false));
+ 
+-        deltaX = x - pose.x;
+-        deltaY = y - pose.y;
+-        targetTheta = fmod(radToDeg(M_PI_2 - atan2(deltaY, deltaX)), 360);
++            deltaX = x - pose.x;
++            deltaY = y - pose.y;
++            targetTheta = fmod(radToDeg(M_PI_2 - atan2(deltaY, deltaX)), 360);
+ 
+-        // check if settling
+-        const float rawDeltaTheta = angleError(targetTheta, pose.theta, false);
+-        if (prevRawDeltaTheta == std::nullopt) prevRawDeltaTheta = rawDeltaTheta;
+-        if (sgn(rawDeltaTheta) != sgn(prevRawDeltaTheta)) settling = true;
+-        prevRawDeltaTheta = rawDeltaTheta;
++            // check if settling
++            const float rawDeltaTheta = angleError(targetTheta, pose.theta, false);
++            if (prevRawDeltaTheta == std::nullopt) prevRawDeltaTheta = rawDeltaTheta;
++            if (sgn(rawDeltaTheta) != sgn(prevRawDeltaTheta)) settling = true;
++            prevRawDeltaTheta = rawDeltaTheta;
+ 
+-        // calculate deltaTheta
+-        if (settling) deltaTheta = angleError(targetTheta, pose.theta, false);
+-        else deltaTheta = angleError(targetTheta, pose.theta, false, params.direction);
+-        if (prevDeltaTheta == std::nullopt) prevDeltaTheta = deltaTheta;
++            // calculate deltaTheta
++            if (settling) deltaTheta = angleError(targetTheta, pose.theta, false);
++            else deltaTheta = angleError(targetTheta, pose.theta, false, params.direction);
++            if (prevDeltaTheta == std::nullopt) prevDeltaTheta = deltaTheta;
+ 
+-        // motion chaining
+-        if (params.minSpeed != 0 && fabs(deltaTheta) < params.earlyExitRange) break;
+-        if (params.minSpeed != 0 && sgn(deltaTheta) != sgn(prevDeltaTheta)) break;
++            // motion chaining
++            if (params.minSpeed != 0 && fabs(deltaTheta) < params.earlyExitRange) break;
++            if (params.minSpeed != 0 && sgn(deltaTheta) != sgn(prevDeltaTheta)) break;
+ 
+-        // calculate the speed
+-        motorPower = angularPID.update(deltaTheta);
+-        angularLargeExit.update(deltaTheta);
+-        angularSmallExit.update(deltaTheta);
++            // calculate the speed
++            motorPower = angularPID.update(deltaTheta);
++            angularLargeExit.update(deltaTheta);
++            angularSmallExit.update(deltaTheta);
+ 
+-        // cap the speed
+-        if (motorPower > params.maxSpeed) motorPower = params.maxSpeed;
+-        else if (motorPower < -params.maxSpeed) motorPower = -params.maxSpeed;
+-        if (fabs(deltaTheta) > 20) motorPower = slew(motorPower, prevMotorPower, angularSettings.slew);
+-        if (motorPower < 0 && motorPower > -params.minSpeed) motorPower = -params.minSpeed;
+-        else if (motorPower > 0 && motorPower < params.minSpeed) motorPower = params.minSpeed;
+-        prevMotorPower = motorPower;
++            // cap the speed
++            if (motorPower > params.maxSpeed) motorPower = params.maxSpeed;
++            else if (motorPower < -params.maxSpeed) motorPower = -params.maxSpeed;
++            if (fabs(deltaTheta) > 20) motorPower = slew(motorPower, prevMotorPower, angularSettings.slew);
++            if (motorPower < 0 && motorPower > -params.minSpeed) motorPower = -params.minSpeed;
++            else if (motorPower > 0 && motorPower < params.minSpeed) motorPower = params.minSpeed;
++            prevMotorPower = motorPower;
+ 
+-        infoSink()->debug("Turn Motor Power: {} ", motorPower);
++            infoSink()->debug("Turn Motor Power: {} ", motorPower);
+ 
+-        // move the drivetrain
+-        if (lockedSide == DriveSide::LEFT) {
+-            drivetrain.rightMotors->move(-motorPower);
+-            drivetrain.leftMotors->brake();
+-        } else {
+-            drivetrain.leftMotors->move(motorPower);
+-            drivetrain.rightMotors->brake();
+-        }
++            if (!motionRunning || pros::competition::get_status() != compState) break;
++            // move the drivetrain
++            if (lockedSide == DriveSide::LEFT) {
++                drivetrain.rightMotors->move(-motorPower);
++                drivetrain.leftMotors->brake();
++            } else {
++                drivetrain.leftMotors->move(motorPower);
++                drivetrain.rightMotors->brake();
++            }
+ 
+-        pros::delay(10);
+-    }
++            pros::delay(10);
++        }
+ 
+-    // set the brake mode of the locked side of the drivetrain to its
+-    // original value
+-    if (lockedSide == DriveSide::LEFT) this->drivetrain.leftMotors->set_brake_mode_all(brakeMode);
+-    else this->drivetrain.rightMotors->set_brake_mode_all(brakeMode);
+-    // stop the drivetrain
+-    drivetrain.leftMotors->move(0);
+-    drivetrain.rightMotors->move(0);
+-    // set distTraveled to -1 to indicate that the function has finished
+-    distTraveled = -1;
+-    this->endMotion();
+-}
+\ No newline at end of file
++        // set the brake mode of the locked side of the drivetrain to its
++        // original value
++        if (lockedSide == DriveSide::LEFT) this->drivetrain.leftMotors->set_brake_mode_all(brakeMode);
++        else this->drivetrain.rightMotors->set_brake_mode_all(brakeMode);
++        // stop the drivetrain
++        drivetrain.leftMotors->move(0);
++        drivetrain.rightMotors->move(0);
++    });
++}
+diff --git a/src/lemlib/chassis/motions/turnToHeading.cpp b/src/lemlib/chassis/motions/turnToHeading.cpp
+index 71488c5ef62679de3b462b07fbfd45dd44d165b6..dec3df0560ef30c58d4f4d057ce3347e83055799 100644
+--- a/src/lemlib/chassis/motions/turnToHeading.cpp
++++ b/src/lemlib/chassis/motions/turnToHeading.cpp
+@@ -7,82 +7,73 @@
+ 
+ void lemlib::Chassis::turnToHeading(float theta, int timeout, TurnToHeadingParams params, bool async) {
+     params.minSpeed = std::abs(params.minSpeed);
+-    this->requestMotionStart();
+-    // were all motions cancelled?
+-    if (!this->motionRunning) return;
+-    // if the function is async, run it in a new task
+-    if (async) {
+-        pros::Task task([&]() { turnToHeading(theta, timeout, params, false); });
+-        this->endMotion();
+-        pros::delay(10); // delay to give the task time to start
+-        return;
+-    }
+-    float targetTheta;
+-    float deltaTheta;
+-    float motorPower;
+-    float prevMotorPower = 0;
+-    float startTheta = getPose().theta;
+-    bool settling = false;
+-    std::optional<float> prevRawDeltaTheta = std::nullopt;
+-    std::optional<float> prevDeltaTheta = std::nullopt;
+-    std::uint8_t compState = pros::competition::get_status();
+-    distTraveled = 0;
+-    Timer timer(timeout);
+-    angularLargeExit.reset();
+-    angularSmallExit.reset();
+-    angularPID.reset();
++    dispatchMotion(async, [this, theta, timeout, params]() mutable {
++        float targetTheta;
++        float deltaTheta;
++        float motorPower;
++        float prevMotorPower = 0;
++        float startTheta = getPose().theta;
++        bool settling = false;
++        std::optional<float> prevRawDeltaTheta = std::nullopt;
++        std::optional<float> prevDeltaTheta = std::nullopt;
++        const std::uint8_t compState = motionCompState;
++        distTraveled = 0;
++        Timer timer(timeout);
++        angularLargeExit.reset();
++        angularSmallExit.reset();
++        angularPID.reset();
+ 
+-    // main loop
+-    while (!timer.isDone() && !angularLargeExit.getExit() && !angularSmallExit.getExit() && this->motionRunning) {
+-        // update variables
+-        Pose pose = getPose();
++        // main loop
++        while (!timer.isDone() && !angularLargeExit.getExit() && !angularSmallExit.getExit() && this->motionRunning &&
++               pros::competition::get_status() == compState) {
++            // update variables
++            Pose pose = getPose();
+ 
+-        // update completion vars
+-        distTraveled = fabs(angleError(pose.theta, startTheta, false));
++            // update completion vars
++            distTraveled = fabs(angleError(pose.theta, startTheta, false));
+ 
+-        targetTheta = theta;
++            targetTheta = theta;
+ 
+-        // check if settling
+-        const float rawDeltaTheta = angleError(targetTheta, pose.theta, false);
+-        if (prevRawDeltaTheta == std::nullopt) prevRawDeltaTheta = rawDeltaTheta;
+-        if (sgn(rawDeltaTheta) != sgn(prevRawDeltaTheta)) settling = true;
+-        prevRawDeltaTheta = rawDeltaTheta;
++            // check if settling
++            const float rawDeltaTheta = angleError(targetTheta, pose.theta, false);
++            if (prevRawDeltaTheta == std::nullopt) prevRawDeltaTheta = rawDeltaTheta;
++            if (sgn(rawDeltaTheta) != sgn(prevRawDeltaTheta)) settling = true;
++            prevRawDeltaTheta = rawDeltaTheta;
+ 
+-        // calculate deltaTheta
+-        if (settling) deltaTheta = angleError(targetTheta, pose.theta, false);
+-        else deltaTheta = angleError(targetTheta, pose.theta, false, params.direction);
+-        if (prevDeltaTheta == std::nullopt) prevDeltaTheta = deltaTheta;
++            // calculate deltaTheta
++            if (settling) deltaTheta = angleError(targetTheta, pose.theta, false);
++            else deltaTheta = angleError(targetTheta, pose.theta, false, params.direction);
++            if (prevDeltaTheta == std::nullopt) prevDeltaTheta = deltaTheta;
+ 
+-        // motion chaining
+-        if (params.minSpeed != 0 && fabs(deltaTheta) < params.earlyExitRange) break;
+-        if (params.minSpeed != 0 && sgn(deltaTheta) != sgn(prevDeltaTheta)) break;
++            // motion chaining
++            if (params.minSpeed != 0 && fabs(deltaTheta) < params.earlyExitRange) break;
++            if (params.minSpeed != 0 && sgn(deltaTheta) != sgn(prevDeltaTheta)) break;
+ 
+-        // calculate the speed
+-        motorPower = angularPID.update(deltaTheta);
+-        angularLargeExit.update(deltaTheta);
+-        angularSmallExit.update(deltaTheta);
++            // calculate the speed
++            motorPower = angularPID.update(deltaTheta);
++            angularLargeExit.update(deltaTheta);
++            angularSmallExit.update(deltaTheta);
+ 
+-        // cap the speed
+-        if (motorPower > params.maxSpeed) motorPower = params.maxSpeed;
+-        else if (motorPower < -params.maxSpeed) motorPower = -params.maxSpeed;
+-        if (fabs(deltaTheta) > 20) motorPower = slew(motorPower, prevMotorPower, angularSettings.slew);
+-        if (motorPower < 0 && motorPower > -params.minSpeed) motorPower = -params.minSpeed;
+-        else if (motorPower > 0 && motorPower < params.minSpeed) motorPower = params.minSpeed;
+-        prevMotorPower = motorPower;
++            // cap the speed
++            if (motorPower > params.maxSpeed) motorPower = params.maxSpeed;
++            else if (motorPower < -params.maxSpeed) motorPower = -params.maxSpeed;
++            if (fabs(deltaTheta) > 20) motorPower = slew(motorPower, prevMotorPower, angularSettings.slew);
++            if (motorPower < 0 && motorPower > -params.minSpeed) motorPower = -params.minSpeed;
++            else if (motorPower > 0 && motorPower < params.minSpeed) motorPower = params.minSpeed;
++            prevMotorPower = motorPower;
+ 
+-        infoSink()->debug("Turn Motor Power: {} ", motorPower);
++            infoSink()->debug("Turn Motor Power: {} ", motorPower);
+ 
+-        // move the drivetrain
+-        drivetrain.leftMotors->move(motorPower);
+-        drivetrain.rightMotors->move(-motorPower);
++            if (!motionRunning || pros::competition::get_status() != compState) break;
++            // move the drivetrain
++            drivetrain.leftMotors->move(motorPower);
++            drivetrain.rightMotors->move(-motorPower);
+ 
+-        pros::delay(10);
+-    }
++            pros::delay(10);
++        }
+ 
+-    // stop the drivetrain
+-    drivetrain.leftMotors->move(0);
+-    drivetrain.rightMotors->move(0);
+-    // set distTraveled to -1 to indicate that the function has finished
+-    distTraveled = -1;
+-    this->endMotion();
+-}
+\ No newline at end of file
++        // stop the drivetrain
++        drivetrain.leftMotors->move(0);
++        drivetrain.rightMotors->move(0);
++    });
++}
+diff --git a/src/lemlib/chassis/motions/turnToPoint.cpp b/src/lemlib/chassis/motions/turnToPoint.cpp
+index 819b9b1b83e760c40686591677b226715323f0dc..60f344e63ae2f5a3fe1043db14f071bf73febab4 100644
+--- a/src/lemlib/chassis/motions/turnToPoint.cpp
++++ b/src/lemlib/chassis/motions/turnToPoint.cpp
+@@ -7,85 +7,76 @@
+ 
+ void lemlib::Chassis::turnToPoint(float x, float y, int timeout, TurnToPointParams params, bool async) {
+     params.minSpeed = std::abs(params.minSpeed);
+-    this->requestMotionStart();
+-    // were all motions cancelled?
+-    if (!this->motionRunning) return;
+-    // if the function is async, run it in a new task
+-    if (async) {
+-        pros::Task task([&]() { turnToPoint(x, y, timeout, params, false); });
+-        this->endMotion();
+-        pros::delay(10); // delay to give the task time to start
+-        return;
+-    }
+-    float targetTheta;
+-    float deltaX, deltaY, deltaTheta;
+-    float motorPower;
+-    float prevMotorPower = 0;
+-    float startTheta = getPose().theta;
+-    bool settling = false;
+-    std::optional<float> prevRawDeltaTheta = std::nullopt;
+-    std::optional<float> prevDeltaTheta = std::nullopt;
+-    std::uint8_t compState = pros::competition::get_status();
+-    distTraveled = 0;
+-    Timer timer(timeout);
+-    angularLargeExit.reset();
+-    angularSmallExit.reset();
+-    angularPID.reset();
++    dispatchMotion(async, [this, x, y, timeout, params]() mutable {
++        float targetTheta;
++        float deltaX, deltaY, deltaTheta;
++        float motorPower;
++        float prevMotorPower = 0;
++        float startTheta = getPose().theta;
++        bool settling = false;
++        std::optional<float> prevRawDeltaTheta = std::nullopt;
++        std::optional<float> prevDeltaTheta = std::nullopt;
++        const std::uint8_t compState = motionCompState;
++        distTraveled = 0;
++        Timer timer(timeout);
++        angularLargeExit.reset();
++        angularSmallExit.reset();
++        angularPID.reset();
+ 
+-    // main loop
+-    while (!timer.isDone() && !angularLargeExit.getExit() && !angularSmallExit.getExit() && this->motionRunning) {
+-        // update variables
+-        Pose pose = getPose();
+-        pose.theta = (params.forwards) ? fmod(pose.theta, 360) : fmod(pose.theta - 180, 360);
++        // main loop
++        while (!timer.isDone() && !angularLargeExit.getExit() && !angularSmallExit.getExit() && this->motionRunning &&
++               pros::competition::get_status() == compState) {
++            // update variables
++            Pose pose = getPose();
++            pose.theta = (params.forwards) ? fmod(pose.theta, 360) : fmod(pose.theta - 180, 360);
+ 
+-        // update completion vars
+-        distTraveled = fabs(angleError(pose.theta, startTheta, false));
++            // update completion vars
++            distTraveled = fabs(angleError(pose.theta, startTheta, false));
+ 
+-        deltaX = x - pose.x;
+-        deltaY = y - pose.y;
+-        targetTheta = fmod(radToDeg(M_PI_2 - atan2(deltaY, deltaX)), 360);
++            deltaX = x - pose.x;
++            deltaY = y - pose.y;
++            targetTheta = fmod(radToDeg(M_PI_2 - atan2(deltaY, deltaX)), 360);
+ 
+-        // check if settling
+-        const float rawDeltaTheta = angleError(targetTheta, pose.theta, false);
+-        if (prevRawDeltaTheta == std::nullopt) prevRawDeltaTheta = rawDeltaTheta;
+-        if (sgn(rawDeltaTheta) != sgn(prevRawDeltaTheta)) settling = true;
+-        prevRawDeltaTheta = rawDeltaTheta;
++            // check if settling
++            const float rawDeltaTheta = angleError(targetTheta, pose.theta, false);
++            if (prevRawDeltaTheta == std::nullopt) prevRawDeltaTheta = rawDeltaTheta;
++            if (sgn(rawDeltaTheta) != sgn(prevRawDeltaTheta)) settling = true;
++            prevRawDeltaTheta = rawDeltaTheta;
+ 
+-        // calculate deltaTheta
+-        if (settling) deltaTheta = angleError(targetTheta, pose.theta, false);
+-        else deltaTheta = angleError(targetTheta, pose.theta, false, params.direction);
+-        if (prevDeltaTheta == std::nullopt) prevDeltaTheta = deltaTheta;
++            // calculate deltaTheta
++            if (settling) deltaTheta = angleError(targetTheta, pose.theta, false);
++            else deltaTheta = angleError(targetTheta, pose.theta, false, params.direction);
++            if (prevDeltaTheta == std::nullopt) prevDeltaTheta = deltaTheta;
+ 
+-        // motion chaining
+-        if (params.minSpeed != 0 && fabs(deltaTheta) < params.earlyExitRange) break;
+-        if (params.minSpeed != 0 && sgn(deltaTheta) != sgn(prevDeltaTheta)) break;
++            // motion chaining
++            if (params.minSpeed != 0 && fabs(deltaTheta) < params.earlyExitRange) break;
++            if (params.minSpeed != 0 && sgn(deltaTheta) != sgn(prevDeltaTheta)) break;
+ 
+-        // calculate the speed
+-        motorPower = angularPID.update(deltaTheta);
+-        angularLargeExit.update(deltaTheta);
+-        angularSmallExit.update(deltaTheta);
++            // calculate the speed
++            motorPower = angularPID.update(deltaTheta);
++            angularLargeExit.update(deltaTheta);
++            angularSmallExit.update(deltaTheta);
+ 
+-        // cap the speed
+-        if (motorPower > params.maxSpeed) motorPower = params.maxSpeed;
+-        else if (motorPower < -params.maxSpeed) motorPower = -params.maxSpeed;
+-        if (fabs(deltaTheta) > 20) motorPower = slew(motorPower, prevMotorPower, angularSettings.slew);
+-        if (motorPower < 0 && motorPower > -params.minSpeed) motorPower = -params.minSpeed;
+-        else if (motorPower > 0 && motorPower < params.minSpeed) motorPower = params.minSpeed;
+-        prevMotorPower = motorPower;
++            // cap the speed
++            if (motorPower > params.maxSpeed) motorPower = params.maxSpeed;
++            else if (motorPower < -params.maxSpeed) motorPower = -params.maxSpeed;
++            if (fabs(deltaTheta) > 20) motorPower = slew(motorPower, prevMotorPower, angularSettings.slew);
++            if (motorPower < 0 && motorPower > -params.minSpeed) motorPower = -params.minSpeed;
++            else if (motorPower > 0 && motorPower < params.minSpeed) motorPower = params.minSpeed;
++            prevMotorPower = motorPower;
+ 
+-        infoSink()->debug("Turn Motor Power: {} ", motorPower);
++            infoSink()->debug("Turn Motor Power: {} ", motorPower);
+ 
+-        // move the drivetrain
+-        drivetrain.leftMotors->move(motorPower);
+-        drivetrain.rightMotors->move(-motorPower);
++            if (!motionRunning || pros::competition::get_status() != compState) break;
++            // move the drivetrain
++            drivetrain.leftMotors->move(motorPower);
++            drivetrain.rightMotors->move(-motorPower);
+ 
+-        pros::delay(10);
+-    }
++            pros::delay(10);
++        }
+ 
+-    // stop the drivetrain
+-    drivetrain.leftMotors->move(0);
+-    drivetrain.rightMotors->move(0);
+-    // set distTraveled to -1 to indicate that the function has finished
+-    distTraveled = -1;
+-    this->endMotion();
+-}
+\ No newline at end of file
++        // stop the drivetrain
++        drivetrain.leftMotors->move(0);
++        drivetrain.rightMotors->move(0);
++    });
++}
+diff --git a/src/lemlib/chassis/motions/waypointParams.hpp b/src/lemlib/chassis/motions/waypointParams.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ea0c4ead1d0ec60a29ad21f92631b0d23250bfb
+--- /dev/null
++++ b/src/lemlib/chassis/motions/waypointParams.hpp
+@@ -0,0 +1,31 @@
++// Field-wise overlays for coordinate and pose paths. Validate before normalizing.
++#pragma once
++#include "lemlib/chassis/chassis.hpp"
++#include <algorithm>
++#include <cmath>
++
++namespace pluslib_detail {
++inline lemlib::MoveToPathParams resolveWaypoint(const lemlib::MoveToPathParams& base,
++                                                const lemlib::PathParamsOverride& o, bool heading_lock = false) {
++    return {o.forwards.value_or(base.forwards),   o.maxSpeed.value_or(base.maxSpeed),
++            o.minSpeed.value_or(base.minSpeed),   o.earlyExitRange.value_or(base.earlyExitRange),
++            o.lookahead.value_or(base.lookahead), o.headingLock.value_or(base.headingLock || heading_lock)};
++}
++
++inline bool validWaypointParams(const lemlib::MoveToPathParams& p) {
++    return std::isfinite(p.maxSpeed) && p.maxSpeed > 0 && std::isfinite(p.minSpeed) &&
++           std::isfinite(p.earlyExitRange) && std::isfinite(p.lookahead) && p.lookahead > 0;
++}
++
++inline lemlib::MoveToPathParams normalizeWaypointParams(lemlib::MoveToPathParams p) {
++    p.maxSpeed = std::min(p.maxSpeed, 127.f);
++    p.minSpeed = std::min(std::fabs(p.minSpeed), p.maxSpeed);
++    p.earlyExitRange = std::fabs(p.earlyExitRange);
++    return p;
++}
++
++inline bool sameWaypointParams(const lemlib::MoveToPathParams& a, const lemlib::MoveToPathParams& b) {
++    return a.forwards == b.forwards && a.maxSpeed == b.maxSpeed && a.minSpeed == b.minSpeed &&
++           a.earlyExitRange == b.earlyExitRange && a.lookahead == b.lookahead && a.headingLock == b.headingLock;
++}
++} // namespace pluslib_detail

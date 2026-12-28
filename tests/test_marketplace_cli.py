@@ -16,7 +16,7 @@ class MarketplaceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.project = self.root / "Robot Project"
         self.project.mkdir()
         self.catalog = cli.load_catalog()

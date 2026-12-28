@@ -25,7 +25,7 @@ jobs:
               tests/extensions_checks.cpp -o /tmp/pluslib-extensions-checks
           /tmp/pluslib-extensions-checks
       - name: Marketplace CLI tests
-        run: python3 -m unittest discover -s tests -p 'test_marketplace_cli.py' -v
+        run: python3 -m unittest discover -s tests -p 'test*.py' -v
       - name: Install PROS CLI (isolated build environment)
         run: |
           python3 -m venv /tmp/pluslib-pros
@@ -35,3 +35,19 @@ jobs:
         run: |
           python3 scripts/build_templates.py --pros /tmp/pluslib-pros/bin/pros --output /tmp/pluslib-dist
           python3 tests/check_package_structure.py --archives /tmp/pluslib-dist
+      - name: Check out pinned LemLib source for behavioral tests
+        uses: actions/checkout@v4
+        with:
+          repository: LemLib/LemLib
+          ref: 3388145e0d90ee3c7c17d7267a30ef64367df4cb
+          path: .ci/upstream
+          persist-credentials: false
+      - name: Check out pinned PlusTune simulator for parity tests
+        uses: actions/checkout@v4
+        with:
+          repository: Offbrand-Window/PlusTune
+          ref: ca2507aacc482d53c93567bc55346a2d5a19e672
+          path: .ci/plustune
+          persist-credentials: false
+      - name: Native motion, PID and localization host regressions
+        run: python3 scripts/test_native_sources.py --upstream .ci/upstream --plustune .ci/plustune

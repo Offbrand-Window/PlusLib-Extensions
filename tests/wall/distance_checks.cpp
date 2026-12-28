@@ -1,0 +1,213 @@
+// Real odometry loop with synthetic wheel, IMU and V5 range data.
+#include "pros_mock.hpp"
+#include "pros/distance.h"
+#include "lemlib/chassis/odom.hpp"
+#include "pluslib/wall_localization.hpp"
+
+namespace sim {
+unsigned now;
+unsigned char mode;
+float travel;
+int ranges[22], confidence = 63, reads;
+
+void tick(unsigned ms) { now += ms; }
+
+void drive(bool, double) {}
+} // namespace sim
+
+int32_t pros::c::distance_get(uint8_t port) {
+    ++sim::reads;
+    return sim::ranges[port];
+}
+
+int32_t pros::c::distance_get_confidence(uint8_t) { return sim::confidence; }
+
+namespace lemlib {
+TrackingWheel::TrackingWheel(pros::MotorGroup* m, float d, float o, float r)
+    : diameter(d),
+      distance(o),
+      rpm(r),
+      motors(m) {}
+
+float TrackingWheel::getDistanceTraveled() { return sim::travel; }
+
+float TrackingWheel::getOffset() { return distance; }
+
+int TrackingWheel::getType() { return 1; }
+
+void TrackingWheel::reset() { sim::travel = 0; }
+} // namespace lemlib
+
+using namespace lemlib;
+
+static int mm(double inches) { return std::lround(25.4 * inches); }
+
+static bool near(float a, float b) { return std::abs(a - b) < 0.025; }
+
+static void step(unsigned ms = 50) {
+    sim::now += ms;
+    update();
+}
+
+int main() {
+    pros::Imu imu;
+    TrackingWheel left((pros::MotorGroup*)nullptr, 3, -6, 300), right((pros::MotorGroup*)nullptr, 3, 6, 300);
+    setSensors({&left, &right, nullptr, nullptr, &imu}, {nullptr, nullptr, 12, 3, 300, 0});
+    step();
+    assert(!getWallStats().enabled && !sim::reads);
+
+    // Config is stored by value, never implicitly enabled, and can be toggled repeatedly.
+    assert(!pluslib::WallLocalization(true));
+    assert(pluslib::WallLocalization(false));
+    pluslib::WallConfig original;
+    original.sensors[0] = {1, 0, 6, 0};
+    assert(pluslib::setConfig(original));
+    original.sensors[0].port = 22; // modifying caller's copy does not touch the saved config
+    step();
+    assert(!sim::reads && !getWallStats().enabled);
+    assert(!pluslib::setConfig(original));
+    setPose({0, 2, 0});
+    sim::ranges[1] = mm(66);
+    assert(pluslib::WallLocalization(true));
+    step();
+    auto accepted = getWallStats().accepted[0];
+    assert(accepted == 1 && near(getPose().y, 0.4));
+    assert(!pluslib::setConfig(original)); // failed replacement leaves active session in place
+    assert(pluslib::WallLocalization(true));
+    step(10);
+    assert(getWallStats().accepted[0] == accepted && sim::reads == 1);
+    assert(pluslib::WallLocalization(false));
+    assert(pluslib::WallLocalization(false));
+    step(50);
+    assert(!getWallStats().enabled && sim::reads == 1 && near(getPose().y, 0.4));
+    assert(pluslib::WallLocalization(true));
+    step(10);
+    assert(getWallStats().accepted[0] == accepted+1 && sim::reads == 2);
+    // Fresh covariance gives a nearly 0.8 gain on the remaining 0.4-inch residual.
+    assert(near(getPose().y, 0.08));
+    original.sensors[0].port = 1;
+    assert(pluslib::setConfig(original)); // valid replacement stops ranging
+    assert(!getWallStats().enabled && !getWallStats().accepted[0] && !getWallStats().rejected[0]);
+    original.mode = static_cast<WallMode>(234);
+    assert(!pluslib::setConfig(original));
+    step();
+    assert(sim::reads == 2);
+    sim::reads = 0;
+    WallConfig cfg;
+    assert(!enableWallLocalization(cfg));
+    cfg.sensors[0] = {1, 0, 6, 0};
+    assert(enableWallLocalization(cfg));
+    auto bad = cfg;
+    bad.sensors[1] = bad.sensors[0];
+    assert(!enableWallLocalization(bad));
+    bad.sensors[1].port = 22;
+    assert(!enableWallLocalization(bad));
+    bad = cfg;
+    bad.maxAngleDeg = NAN;
+    assert(!enableWallLocalization(bad));
+    assert(getWallStats().enabled);
+
+    // Straight-on measurement: prior variance 4, range variance 1, gain magnitude 0.8.
+    setPose({0, 2, 0});
+    sim::ranges[1] = mm(66);
+    step();
+    assert(near(getPose().y, 0.4) && getSpeed().y == 0 && getPose().x == 0);
+    step(10);
+    assert(sim::reads == 1);
+    step(40);
+    assert(getPose().y < 0.3 && getWallStats().accepted[0] == 2);
+    setPose({0, 2, 0});
+    step();
+    assert(near(getPose().y, 0.4)); // covariance also reset
+    disableWallLocalization();
+    const auto before = getPose();
+    step();
+    assert(sim::reads == 3 && getPose().y == before.y);
+
+    cfg.mode = WallMode::Reset;
+    cfg.sensors[0] = {1, 3, 5, 0};
+    assert(enableWallLocalization(cfg));
+    setPose({8, 33, 20});
+    const double a = 20 * M_PI / 180;
+    sim::ranges[1] = mm((72 - 30 + 3 * std::sin(a)) / std::cos(a) - 5);
+    step();
+    assert(near(getPose().y, 30) && getPose().x == 8 && near(getPose().theta, 20));
+
+    // Four faces with distinct offsets, translated origin, both negative normals last.
+    cfg.minX = cfg.minY = 0;
+    cfg.maxX = cfg.maxY = 144;
+    cfg.sensors = {{{1, 0, 6, 0}, {2, 5, 0, 90}, {3, 0, -4, 180}, {4, -3, 0, -90}}};
+    assert(enableWallLocalization(cfg));
+    setPose({70, 75, 0});
+    sim::ranges[1] = mm(64);
+    sim::ranges[2] = mm(66);
+    sim::ranges[3] = mm(70);
+    sim::ranges[4] = mm(70);
+    step();
+    for (auto n : getWallStats().accepted) assert(n == 1);
+    assert(near(getPose().x, 73) && near(getPose().y, 74));
+
+    cfg = {};
+    cfg.sensors[0] = {1};
+    assert(enableWallLocalization(cfg));
+    setPose({0, 42, 0});
+    for (int value : {0, -1, INT32_MAX, 9999, 2001, mm(10)}) {
+        sim::ranges[1] = value;
+        step();
+    }
+    sim::ranges[1] = mm(30);
+    for (int quality : {0, INT32_MAX}) {
+        sim::confidence = quality;
+        step();
+    }
+    sim::confidence = 63;
+    setPose({0, 42, 44});
+    step();
+    setPose({71, 42, 0});
+    step();
+    assert(getWallStats().rejected[0] == 10 && !getWallStats().accepted[0]);
+    setPose({0, 66, 0});
+    sim::confidence = 0;
+    sim::ranges[1] = mm(6);
+    step();
+    assert(getWallStats().accepted[0] == 1);
+    sim::confidence = 63;
+
+    cfg.initialPositionSigma = 0.2f;
+    assert(enableWallLocalization(cfg));
+    setPose({0, 42, 0});
+    sim::ranges[1] = mm(26); // under hard gate, over 3 sigma
+    step();
+    assert(getPose().y == 42 && getWallStats().rejected[0] == 1);
+
+    // Heading Jacobian for a front beam mounted right of center.
+    cfg = {};
+    cfg.sensors[0] = {1, 6, 0, 0};
+    assert(enableWallLocalization(cfg));
+    setPose({0, 42, 360});
+    sim::ranges[1] = mm(31);
+    step();
+    assert(getPose().theta > 360 && getPose().y < 42);
+    imu.rotation = 10;
+    step(10);
+    assert(near(getPose().theta, 370.08f));
+
+    // Simulate a 50-inch approach with 6% excess encoder travel and interrupted ranging.
+    cfg.sensors[0] = {1, 0, 5, 0, 0.5f};
+    assert(enableWallLocalization(cfg));
+    setPose({0, 0, 0});
+    sim::now = UINT32_MAX - 20;
+    for (int i = 1; i <= 200; ++i) {
+        sim::travel = i * 0.265f;
+        sim::ranges[1] = i > 50 && i < 100 ? 9999 : mm(67 - i * 0.25);
+        step(10);
+    }
+    const float error = std::abs(getPose().y - 50);
+    assert(error < 1 && getWallStats().rejected[0] > 0 && getWallStats().accepted[0] > 25);
+    printf("Distance checks: simulated 50 in approach, raw error 3 in, filtered %.3f in\n", error);
+
+    // The generic core range converter remains available.
+    assert(!distanceInches(19) && !distanceInches(2001) && !distanceInches(INT32_MAX));
+    assert(distanceInches(20) && distanceInches(2000) && near(*distanceInches(254), 10));
+    puts("PASS wall localization and EKF");
+}
